@@ -1,4 +1,4 @@
-# Complete Command Reference — SPECTER v10.11.0
+# Complete Command Reference — SPECTER v10.11.1
 
 > Made by **LedZy**
 
@@ -94,9 +94,9 @@ All commands installed after running `sudo bash specter.sh --full`
 | `pq-keygen` | Generate Kyber-1024 (encryption) + Dilithium3 (signing) NIST PQC keypair |
 | `pq-encrypt <file>` | Post-quantum encrypt: Kyber-1024 KEM + AES-256-GCM hybrid encryption |
 | `pq-decrypt <file.pqenc>` | Post-quantum decrypt using Kyber-1024 private key |
-| `dualhop-start` | Start I2P daemon + configure proxychains4 for I2P → Tor dual chain |
-| `dualhop-exec <cmd>` | Execute command through I2P → Tor (adversary must compromise both networks) |
-| `dualhop-status` | Show I2P + Tor dual-hop routing status |
+| `dualhop-start` | Start Tor + I2P side by side; route `.i2p` via I2P and everything else via Tor |
+| `dualhop-exec <cmd>` | Run a command via I2P if it targets a `.i2p` host, otherwise via Tor |
+| `dualhop-status` | Show Tor exit, I2P router and `.i2p` reachability |
 | `dualhop-stop` | Stop I2P daemon |
 | `tpm-check` | Verify TPM 2.0 chip present + show current PCR state |
 | `tpm-seal <secret>` | Seal secret to hardware boot state (PCRs 0,1,2,3,4,7) — survives only clean boots |
@@ -309,7 +309,7 @@ sudo bash specter.sh --v10-9       # Install v10.9 Zero Trace Protocol only
 sudo bash specter.sh --v10-10      # Install v10.10 Absolute Zero only
 sudo bash specter.sh --build-usb   # Build bootable amnesic SPECTER Live USB
 sudo bash specter.sh --pq          # Install post-quantum crypto (pq-install)
-sudo bash specter.sh --dualhop     # Start I2P + Tor dual-hop routing
+sudo bash specter.sh --dualhop     # Start Tor + I2P dual-network routing
 sudo bash specter.sh --tpm         # Check TPM 2.0 status
 sudo bash specter.sh --hardware    # Show hardware buy list + setup checklist
 sudo bash specter.sh --v10-11      # Install v10.11 Iron Shield only

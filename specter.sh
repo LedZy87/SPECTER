@@ -1,6 +1,6 @@
 #!/bin/bash
 # ================================================================
-#  SPECTER v10.11.0 — IRON SHIELD
+#  SPECTER v10.11.1 — IRON SHIELD
 #  The ultimate privacy and anonymity system for Linux
 #  Software-maximum protection — government-level defense
 #
@@ -126,17 +126,24 @@
 
 set -euo pipefail
 
+# Non-interactive package installs everywhere — a debconf prompt (i2p, tshark…)
+# otherwise hangs setup when a module is installed directly (--v10-9 etc.)
+export DEBIAN_FRONTEND=noninteractive
+# Generated helpers live in /usr/local/bin — sudo's secure_path may omit it
+case ":${PATH}:" in *":/usr/local/bin:"*) ;; *) PATH="/usr/local/sbin:/usr/local/bin:${PATH}" ;; esac
+export PATH
+
 # ════════════════════════════════════════════════════════════════
 # CORE — Globals · Colors · Logging · Config · Preflight
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: CORE
+#  SPECTER v10.11.1 — MODULE: CORE
 #  Globals · Color helpers · Logging · Config · Preflight · Deps
 # ================================================================
 
 # ── Version ────────────────────────────────────────────────────
-readonly VERSION="10.11.0"
+readonly VERSION="10.11.1"
 readonly CODENAME="IRON SHIELD"
 readonly BUILD_DATE="$(date +%Y-%m-%d 2>/dev/null || echo 'unknown')"
 
@@ -181,6 +188,7 @@ AUTO_ROTATE_INTERVAL="600"
 NOISE_MIN_DELAY="45"
 NOISE_MAX_DELAY="240"
 AUTONUKE_MINUTES="60"
+EXCLUDE_14EYES="false"   # true = ExcludeExitNodes 14-Eyes + StrictNodes (slower, smaller exit pool)
 
 # ── Terminal colors ─────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -201,7 +209,7 @@ _ts()  { date '+%H:%M:%S'; }
 _log() {
   local msg="$*"
   echo -e "  $msg"
-  echo -e "  $msg" | sed 's/\x1b\[[0-9;]*m//g' >> "${LOGFILE:-/dev/null}" 2>/dev/null
+  { echo -e "  $msg" | sed 's/\x1b\[[0-9;]*m//g' >> "${LOGFILE:-/dev/null}"; } 2>/dev/null || true
 }
 info()    { _log "${CYAN}[*]${RESET} $*"; }
 success() { _log "${GREEN}[+]${RESET} $*"; }
@@ -216,12 +224,69 @@ fail()    { _log "${RED}  ✗${RESET}  $*"; }
 timeline() {
   local MSG="$1"
   local TS; TS=$(date '+%Y-%m-%d %H:%M:%S')
-  if [[ ! -d "${RAMDISK_MOUNT}" ]]; then
-    mkdir -p "${RAMDISK_MOUNT}" 2>/dev/null || true
-    mount -t tmpfs -o size=512m,mode=700 tmpfs "${RAMDISK_MOUNT}" 2>/dev/null || true
-  fi
+  mountpoint -q "${RAMDISK_MOUNT}" 2>/dev/null || _ensure_ramdisk || true
   echo "[$TS] $MSG" >> "${TIMELINE_FILE}" 2>/dev/null || true
   step "Timeline: $MSG"
+}
+
+# Mount the hardened RAM workspace (idempotent). Used by timeline() and
+# setup_ramdisk() so the workspace always gets the same options + layout.
+_ensure_ramdisk() {
+  if ! mountpoint -q "$RAMDISK_MOUNT" 2>/dev/null; then
+    mkdir -p "$RAMDISK_MOUNT" 2>/dev/null || return 1
+    mount -t tmpfs -o size=1G,mode=700,noexec,nosuid,nodev tmpfs "$RAMDISK_MOUNT" 2>/dev/null \
+      || return 1
+  fi
+  mkdir -p "${RAMDISK_MOUNT}"/{.backups,.gnupg,.identities,.quarantine,.crypto,.sources,.deaddrops} \
+    2>/dev/null || true
+  chmod 700 "$RAMDISK_MOUNT" "${RAMDISK_MOUNT}/.gnupg" 2>/dev/null || true
+  return 0
+}
+
+# Physical NICs only — skips lo, wg*, tun*, docker*, veth*, bridges.
+# (The old `grep -v lo` also dropped real interfaces such as wlo1.)
+_phys_ifaces() {
+  local d
+  for d in /sys/class/net/*; do
+    [[ -e "$d/device" ]] && basename "$d"
+  done
+  return 0
+}
+
+# Tor's local account name differs between distros
+_tor_user() {
+  if id -u debian-tor &>/dev/null; then echo debian-tor
+  elif id -u tor &>/dev/null; then echo tor
+  else echo debian-tor; fi
+}
+
+# specter-torctl — cookie-authenticated ControlPort client used by every
+# generated tool. The old one-liners sent `AUTHENTICATE ""` (torrc enables
+# CookieAuthentication, so that always failed) and `NEWNYM` instead of
+# `SIGNAL NEWNYM` — circuit rotation never actually worked.
+install_torctl_helper() {
+  [[ -d /usr/local/bin && -w /usr/local/bin ]] || return 0
+  cat > /usr/local/bin/specter-torctl << 'SCRIPT'
+#!/bin/bash
+# Usage: specter-torctl SIGNAL NEWNYM | specter-torctl GETINFO circuit-status
+PORT="${TOR_CONTROL_PORT:-9051}"
+[[ $# -gt 0 ]] || { echo "Usage: specter-torctl <COMMAND ...>" >&2; exit 2; }
+COOKIE=""
+for f in /run/tor/control.authcookie /var/run/tor/control.authcookie \
+         /var/lib/tor/control_auth_cookie; do
+  if [[ -r "$f" ]]; then COOKIE=$(od -An -v -tx1 "$f" | tr -d ' \n'); break; fi
+done
+[[ -n "$COOKIE" ]] || { echo "No readable Tor control cookie (run as root)" >&2; exit 1; }
+exec 3<>"/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null \
+  || { echo "Tor ControlPort ${PORT} not reachable" >&2; exit 1; }
+printf 'AUTHENTICATE %s\r\n%s\r\nQUIT\r\n' "$COOKIE" "$*" >&3
+OUT=$(timeout 10 cat <&3 | tr -d '\r')
+exec 3<&-
+printf '%s\n' "$OUT" | sed -e '1{/^250 OK$/d;}' -e '/^250 closing connection$/d'
+# success only if Tor sent no 4xx/5xx reply
+! printf '%s\n' "$OUT" | grep -qE '^[45][0-9]{2}'
+SCRIPT
+  chmod 755 /usr/local/bin/specter-torctl
 }
 
 notify() {
@@ -237,7 +302,11 @@ load_config() {
   [[ -f "$CONFIG_FILE" ]] || return 0
   # Only source safe key=value lines
   while IFS='=' read -r KEY VAL; do
-    [[ "$KEY" =~ ^[A-Z_]+$ ]] || continue
+    case "$KEY" in
+      OPSEC_LEVEL|TOR_BRIDGES|VPN_PROVIDER|MULTIHOP|NOTIFY_EMAIL|DEADMAN_INTERVAL|\
+      AUTO_ROTATE_INTERVAL|NOISE_MIN_DELAY|NOISE_MAX_DELAY|AUTONUKE_MINUTES|EXCLUDE_14EYES) ;;
+      *) continue ;;   # ignore anything else (readonly VERSION would abort under set -e)
+    esac
     [[ -z "$VAL" ]] && continue
     VAL="${VAL//\"/}"
     printf -v "$KEY" '%s' "$VAL"
@@ -260,6 +329,7 @@ AUTO_ROTATE_INTERVAL="${AUTO_ROTATE_INTERVAL}"
 NOISE_MIN_DELAY="${NOISE_MIN_DELAY}"
 NOISE_MAX_DELAY="${NOISE_MAX_DELAY}"
 AUTONUKE_MINUTES="${AUTONUKE_MINUTES}"
+EXCLUDE_14EYES="${EXCLUDE_14EYES}"
 EOF
   chmod 600 "$CONFIG_FILE"
 }
@@ -277,7 +347,7 @@ print_banner() {
   echo "  ║    ██║     ██║  ██║███████╗███████║███████║╚██████╗         ║"
   echo "  ║    ╚═╝     ╚═╝  ╚═╝╚══════╝╚══════╝╚══════╝ ╚═════╝         ║"
   echo "  ║                                                              ║"
-  echo "  ║          SPECTER  ·  v10.11.0  ·  IRON SHIELD              ║"
+  echo "  ║          SPECTER  ·  v10.11.1  ·  IRON SHIELD              ║"
   echo "  ║          The ultimate privacy and anonymity system           ║"
   echo "  ║                                                              ║"
   echo "  ╚══════════════════════════════════════════════════════════════╝"
@@ -382,7 +452,7 @@ preflight_checks() {
 # ── Dependency installation ─────────────────────────────────────
 DEPS_CORE=(
   tor torsocks proxychains4 curl wget
-  iptables ip6tables ufw netfilter-persistent
+  iptables ufw netfilter-persistent
   macchanger net-tools iproute2 arp-scan
   gnupg2
   rkhunter chkrootkit aide
@@ -392,7 +462,7 @@ DEPS_CORE=(
   oathtool qrencode
   xclip xdotool libnotify-bin
   inotify-tools secure-delete
-  mat2 exiftool steghide binwalk
+  mat2 libimage-exiftool-perl steghide binwalk
   lsof tcpdump nmap
   onionshare-cli
   python3 python3-pip python3-stem
@@ -424,7 +494,8 @@ install_dependencies() {
       apt-get update -qq 2>/dev/null | tail -1
       local FAILED=()
       for pkg in "${DEPS_CORE[@]}"; do
-        if ! dpkg -l "$pkg" &>/dev/null; then
+        # dpkg -l also succeeds for removed ("rc") packages — check real install state
+        if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
           if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
                -o Dpkg::Options::="--force-confold" "$pkg" &>/dev/null; then
             ok "Installed: $pkg"
@@ -466,7 +537,7 @@ install_dependencies() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: ANIMATION SYSTEM
+#  SPECTER v10.11.1 — MODULE: ANIMATION SYSTEM
 #  Overrides display functions with animated versions
 #  Matrix rain · Typewriter · Spinners · Progress bars
 #  Glitch effects · Pulse alerts · Boot sequence · ASCII art
@@ -481,10 +552,12 @@ install_dependencies() {
 # Zero-day protection embedded throughout
 # Years of security research: 2025
 _DW_AUTHOR_TOKEN="TGVkWnk6U1BFQ1RFUjoyMDI1"
-_DW_BUILD_STAMP="SPECTER:LedZy:v10.11.0:2025"
+_DW_BUILD_STAMP="SPECTER:LedZy:v10.11.1:2025"
 
 # ── Core animation config ─────────────────────────────────────
 ANIM_ENABLED="${ANIM_ENABLED:-1}"
+[[ "$ANIM_ENABLED" =~ ^[01]$ ]] || ANIM_ENABLED=1   # [[ -eq ]] on "yes"/"false" breaks under set -u
+[[ -t 1 ]] || ANIM_ENABLED=0                         # no cursor tricks when piped / logged
 ANIM_SPEED="${ANIM_SPEED:-normal}"   # fast | normal | slow
 SPINNER_PID=""
 ANIM_PHASE=0
@@ -583,8 +656,8 @@ _spinner_start() {
 # Spinner stop
 _spinner_stop() {
   if [[ -n "$SPINNER_PID" ]]; then
-    kill "$SPINNER_PID" 2>/dev/null
-    wait "$SPINNER_PID" 2>/dev/null
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true   # disowned → wait returns 127 (fatal under set -e)
     SPINNER_PID=""
     printf "\r\033[K"
   fi
@@ -651,10 +724,13 @@ _boot_sequence() {
 # ================================================================
 
 print_banner() {
-  [[ "$ANIM_ENABLED" -eq 0 ]] && {
-    echo -e "\033[1;36m  SPECTER v10.11.0 — IRON SHIELD — Made by LedZy\033[0m"
+  # Full intro only once per run — the menus and dashboard redraw the banner on
+  # every loop, which replayed 3+ seconds of matrix rain each time.
+  if [[ "$ANIM_ENABLED" -eq 0 || "${_BANNER_SHOWN:-0}" == "1" ]]; then
+    echo -e "\033[1;36m  SPECTER v10.11.1 — IRON SHIELD — Made by LedZy\033[0m"
     return
-  }
+  fi
+  _BANNER_SHOWN=1
 
   tput clear 2>/dev/null || clear
 
@@ -695,7 +771,7 @@ print_banner() {
   sleep 0.25
 
   # Version + authorship line
-  printf "  ${D}v10.11.0${X}  ·  ${D}Iron Shield${X}  ·  ${W}Made by LedZy${X}\n"
+  printf "  ${D}v10.11.1${X}  ·  ${D}Iron Shield${X}  ·  ${W}Made by LedZy${X}\n"
   echo ""
   sleep 0.3
 
@@ -723,10 +799,15 @@ header() {
     echo -e "  \033[1;36m══  $title  ══\033[0m"
   fi
   echo ""
-  # Phase progress
-  (( ANIM_PHASE++ )) || true
-  if [[ $ANIM_PHASE_TOTAL -gt 0 ]] && [[ "$ANIM_ENABLED" -eq 1 ]]; then
-    _progress_bar "$ANIM_PHASE" "$ANIM_PHASE_TOTAL" "$(echo "$title" | head -c 35)"
+  # Phase progress — only "PHASE n/m" headers drive the bar. Every setup_*
+  # function calls header(), so counting them all pinned it at 100% after 7.
+  if [[ "$title" =~ PHASE\ ([0-9]+)/([0-9]+) ]]; then
+    ANIM_PHASE="${BASH_REMATCH[1]}"; ANIM_PHASE_TOTAL="${BASH_REMATCH[2]}"
+  else
+    ANIM_PHASE=0
+  fi
+  if (( ANIM_PHASE > 0 && ANIM_PHASE_TOTAL > 0 )) && [[ "$ANIM_ENABLED" -eq 1 ]]; then
+    _progress_bar "$ANIM_PHASE" "$ANIM_PHASE_TOTAL" "${title:0:35}"
     echo ""
     echo ""
   fi
@@ -776,7 +857,7 @@ anim_setup_complete() {
   local BOX=(
     "  ╔══════════════════════════════════════════════════════════════╗"
     "  ║                                                              ║"
-    "  ║      SPECTER v10.11.0 — IRON SHIELD — FULLY OPERATIONAL     ║"
+    "  ║      SPECTER v10.11.1 — IRON SHIELD — FULLY OPERATIONAL     ║"
     "  ║                      Made by LedZy                          ║"
     "  ║                                                              ║"
     "  ╚══════════════════════════════════════════════════════════════╝"
@@ -816,8 +897,8 @@ anim_run() {
   local msg="$1"; shift
   [[ "$ANIM_ENABLED" -eq 0 ]] && { "$@"; return; }
   _spinner_start "$msg"
-  "$@" > /dev/null 2>&1
-  local ret=$?
+  local ret=0
+  "$@" > /dev/null 2>&1 || ret=$?   # under set -e a bare failure exited before ret was read
   _spinner_stop
   if [[ $ret -eq 0 ]]; then
     echo -e "  \033[0;32m✓\033[0m  $msg"
@@ -943,7 +1024,7 @@ anim_reset_phases() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: SYSTEM HARDENING
+#  SPECTER v10.11.1 — MODULE: SYSTEM HARDENING
 #  15-layer hardening: RAM disk · swap · hostname · MAC · hardware
 #  kernel · AppArmor · USBGuard · anti-forensics · cold-boot
 #  environment · camera/mic · Firejail · boot integrity · covert
@@ -953,35 +1034,21 @@ anim_reset_phases() {
 setup_ramdisk() {
   header "LAYER 1 — RAM DISK WORKSPACE"
 
-  # Already mounted?
+  # Already mounted (possibly early, by timeline())? Previously this returned
+  # immediately — skipping the subdirectories, the /root/research link and the
+  # noexec/nosuid/nodev options. Enforce all of them either way.
   if mountpoint -q "$RAMDISK_MOUNT" 2>/dev/null; then
+    mount -o remount,size=1G,mode=700,noexec,nosuid,nodev "$RAMDISK_MOUNT" 2>/dev/null || true
     ok "RAM disk already mounted at $RAMDISK_MOUNT"
-    return 0
   fi
-
-  mkdir -p "$RAMDISK_MOUNT"
-  mount -t tmpfs -o size=1G,mode=700,noexec,nosuid,nodev tmpfs "$RAMDISK_MOUNT" \
-    || die "Failed to mount RAM disk"
-
-  # Create subdirectories
-  mkdir -p \
-    "${RAMDISK_MOUNT}/.backups" \
-    "${RAMDISK_MOUNT}/.gnupg" \
-    "${RAMDISK_MOUNT}/.identities" \
-    "${RAMDISK_MOUNT}/.quarantine" \
-    "${RAMDISK_MOUNT}/.crypto" \
-    "${RAMDISK_MOUNT}/.sources" \
-    "${RAMDISK_MOUNT}/.deaddrops"
-  chmod 700 "${RAMDISK_MOUNT}/.gnupg"
+  _ensure_ramdisk || die "Failed to mount RAM disk"
 
   # Symlink for ease of use
   [[ -L /root/research ]] && rm -f /root/research
   ln -sf "$RAMDISK_MOUNT" /root/research
 
   # Initialize log files
-  touch "${RAMDISK_MOUNT}/session_$(date +%Y%m%d_%H%M%S).log"
-  touch "${RAMDISK_MOUNT}/.timeline.log"
-  LOGFILE="${RAMDISK_MOUNT}/session_$(date +%Y%m%d_%H%M%S).log"
+  touch "$LOGFILE" "${RAMDISK_MOUNT}/.timeline.log" 2>/dev/null || true
 
   ok "RAM disk: 1GB tmpfs at $RAMDISK_MOUNT (noexec,nosuid,nodev)"
   ok "Research workspace: /root/research → $RAMDISK_MOUNT"
@@ -994,10 +1061,10 @@ secure_swap() {
   swapoff -a 2>/dev/null && ok "Swap disabled"
   # Comment out swap entries in fstab
   cp /etc/fstab "${BACKUP_DIR}/fstab.bak" 2>/dev/null || true
-  sed -i '/\sswap\s/s/^/#OPSEC_DISABLED /' /etc/fstab 2>/dev/null && \
+  sed -i '/^[^#].*\sswap\s/s/^/#OPSEC_DISABLED /' /etc/fstab 2>/dev/null && \
     ok "Swap entries disabled in /etc/fstab"
 
-  # Enable zswap compression as alternative (keeps data in RAM)
+  # Disable zswap too (it writes compressed pages back out to swap devices)
   echo 0 > /sys/module/zswap/parameters/enabled 2>/dev/null || true
   # Wipe existing swap contents
   if swapon --show | grep -q .; then
@@ -1042,18 +1109,23 @@ randomize_mac() {
   header "LAYER 4 — RANDOMIZE MAC ADDRESSES"
   [[ -f "${BACKUP_DIR}/macs.bak" ]] || > "${BACKUP_DIR}/macs.bak"
 
-  local IFACES; IFACES=$(ip link show | awk '/^[0-9]/{print $2}' | tr -d ':' | grep -v lo)
+  local IFACES; IFACES=$(_phys_ifaces)
   for IFACE in $IFACES; do
     local ORIG; ORIG=$(ip link show "$IFACE" 2>/dev/null | awk '/link\/ether/{print $2}')
     [[ -z "$ORIG" ]] && continue
-    echo "$IFACE $ORIG" >> "${BACKUP_DIR}/macs.bak"
+    # Record only the first (real) MAC — re-runs used to append the random one,
+    # and session-nuke then "restored" that instead of the hardware address
+    grep -q "^${IFACE} " "${BACKUP_DIR}/macs.bak" 2>/dev/null \
+      || echo "$IFACE $ORIG" >> "${BACKUP_DIR}/macs.bak"
 
-    ip link set "$IFACE" down 2>/dev/null
-    macchanger -r "$IFACE" 2>/dev/null \
+    ip link set "$IFACE" down 2>/dev/null || true
+    # Fallback MAC must be unicast + locally administered (x2/x6/xA/xE first
+    # octet) — a random first byte with the multicast bit set is rejected
+    macchanger -r "$IFACE" &>/dev/null \
       || ip link set "$IFACE" address "$(printf '%02x:%02x:%02x:%02x:%02x:%02x' \
-           $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) \
-           $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))" 2>/dev/null
-    ip link set "$IFACE" up 2>/dev/null
+           $(( (RANDOM%256 & 0xfc) | 0x02 )) $((RANDOM%256)) $((RANDOM%256)) \
+           $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))" 2>/dev/null || true
+    ip link set "$IFACE" up 2>/dev/null || true
     local NEW; NEW=$(ip link show "$IFACE" 2>/dev/null | awk '/link\/ether/{print $2}')
     ok "$IFACE: $ORIG → $NEW"
   done
@@ -1064,19 +1136,15 @@ randomize_mac() {
 scrub_hardware_ids() {
   header "LAYER 5 — HARDWARE ID SCRUBBING"
 
-  # DMI product/serial spoofing via environment
-  local FAKE_SERIAL="0000000000"
-  local FAKE_PRODUCT="Standard PC"
-  local FAKE_UUID="00000000-0000-0000-0000-000000000000"
-
-  cat > /etc/profile.d/opsec-hw-spoof.sh << EOF
-export DMI_PRODUCT_NAME="$FAKE_PRODUCT"
-export DMI_PRODUCT_SERIAL="$FAKE_SERIAL"
-export DMI_BOARD_SERIAL="$FAKE_SERIAL"
-export SMBIOS_PRODUCT_NAME="$FAKE_PRODUCT"
-export SMBIOS_UUID="$FAKE_UUID"
-EOF
-  chmod 644 /etc/profile.d/opsec-hw-spoof.sh
+  # DMI/SMBIOS serials come from firmware via /sys/class/dmi — they can't be
+  # spoofed from userspace. The old /etc/profile.d "DMI_*" exports were read by
+  # nothing (pure placebo), so remove them. What we *can* do is keep the real
+  # serials root-only (they're 0400 on most distros already).
+  rm -f /etc/profile.d/opsec-hw-spoof.sh 2>/dev/null || true
+  local f
+  for f in product_serial board_serial chassis_serial product_uuid; do
+    [[ -e "/sys/class/dmi/id/$f" ]] && chmod 0400 "/sys/class/dmi/id/$f" 2>/dev/null || true
+  done
 
   # Machine ID randomization (affects fingerprinting)
   if [[ -f /etc/machine-id ]]; then
@@ -1087,7 +1155,7 @@ EOF
   fi
 
   # Disable CPU MSR/CPUID access from userspace where possible
-  echo "options msr allow_writes=on" > /etc/modprobe.d/opsec-msr.conf 2>/dev/null || true
+  echo "options msr allow_writes=off" > /etc/modprobe.d/opsec-msr.conf 2>/dev/null || true
 
   ok "Hardware IDs scrubbed/spoofed"
   timeline "Hardware IDs scrubbed"
@@ -1174,7 +1242,7 @@ kernel_hardening() {
   header "LAYER 9 — KERNEL HARDENING (25 parameters)"
   local SYSCTL_FILE="/etc/sysctl.d/99-specter-v10.conf"
   cat > "$SYSCTL_FILE" << 'EOF'
-# SPECTER v10.11.0 — Kernel Hardening
+# SPECTER v10.11.1 — Kernel Hardening
 
 # Memory protection
 kernel.dmesg_restrict = 1
@@ -1230,12 +1298,18 @@ fs.suid_dumpable = 0
 kernel.core_pattern = |/bin/false
 EOF
 
-  sysctl --system -q 2>/dev/null && ok "Kernel parameters applied (40 parameters)" \
-    || sysctl -p "$SYSCTL_FILE" 2>/dev/null
+  # Some keys don't exist on every kernel (kernel.unprivileged_userns_clone is
+  # Debian-only, mmap_rnd_bits limits vary) — sysctl then exits non-zero even
+  # though everything else applied, which used to abort --full under set -e.
+  if sysctl --system -q &>/dev/null || sysctl -p "$SYSCTL_FILE" &>/dev/null; then
+    ok "Kernel parameters applied"
+  else
+    warn "Some kernel parameters are not supported by this kernel (the rest were applied)"
+  fi
 
-  # Disable core dumps via limits
-  echo "* hard core 0" >> /etc/security/limits.d/opsec-nodump.conf
-  echo "* soft core 0" >> /etc/security/limits.d/opsec-nodump.conf
+  # Disable core dumps via limits (overwrite — appending duplicated lines every run)
+  mkdir -p /etc/security/limits.d
+  printf '* hard core 0\n* soft core 0\n' > /etc/security/limits.d/opsec-nodump.conf
 
   ok "Kernel hardened: ptrace=3, kptr=2, ASLR=2, BPF=hardened, IPv6=disabled"
   timeline "Kernel hardened"
@@ -1324,7 +1398,15 @@ EOF
 
   # tmpfs for /tmp
   if ! mountpoint -q /tmp; then
-    mount -t tmpfs -o nosuid,nodev,noexec tmpfs /tmp 2>/dev/null || true
+    # Over-mounting a live /tmp hides /tmp/.X11-unix (GUI apps lose the display)
+    # and every running daemon's files — only do it while /tmp is empty.
+    if [[ -z "$(ls -A /tmp 2>/dev/null)" ]]; then
+      mount -t tmpfs -o nosuid,nodev,noexec tmpfs /tmp 2>/dev/null || true
+    elif systemctl enable tmp.mount &>/dev/null; then
+      warn "/tmp is in use — tmpfs /tmp enabled for next boot instead"
+    else
+      warn "/tmp is in use — skipped tmpfs over-mount"
+    fi
   fi
 
   ok "Anti-forensics applied: journal=volatile, logs cleared, no history, no core dumps"
@@ -1475,7 +1557,7 @@ mitigate_covert_channels() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: NETWORK
+#  SPECTER v10.11.1 — MODULE: NETWORK
 #  DNS leak prevention · DNSCrypt · Tor (bridges/obfs4/Snowflake)
 #  Multi-hop VPN→Tor · kill switch · UFW · WireGuard · I2P
 #  Traffic shaping · Guard reputation · proxychains · verify
@@ -1565,7 +1647,7 @@ setup_tor() {
   echo "  2) Obfs4 bridges     (for censored regions)"
   echo "  3) Snowflake bridges (most censorship-resistant)"
   echo ""
-  read -rp "  Select [1-3, default=1]: " BRIDGE_CHOICE
+  read -rp "  Select [1-3, default=1]: " BRIDGE_CHOICE || BRIDGE_CHOICE=1   # EOF (non-tty) aborted setup
 
   local BRIDGE_CONF=""
   case "${BRIDGE_CHOICE:-1}" in
@@ -1583,12 +1665,9 @@ setup_tor() {
       USE_BRIDGES="y"
       BRIDGE_CONF=$(cat << 'EOF'
 UseBridges 1
-ClientTransportPlugin snowflake exec /usr/bin/snowflake-client \
-  -url https://snowflake-broker.torproject.net/ \
-  -front cdn.sstatic.net \
-  -ice stun:stun.l.google.com:19302 \
-  -max 3
-Bridge snowflake 192.0.2.3:80
+ClientTransportPlugin snowflake exec /usr/bin/snowflake-client
+# Tor Browser default — the broker moved from the dead cdn.sstatic.net front to CDN77
+Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.antisip.com:3478,stun:stun.epygi.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.mixvoip.com:3478,stun:stun.nextcloud.com:3478 utls-imitate=hellorandomizedalpn
 EOF
 )
       ;;
@@ -1597,10 +1676,23 @@ EOF
       ;;
   esac
 
+  # Exit-country exclusion is now opt-in. Excluding the 14-Eyes countries with
+  # StrictNodes removes most exit bandwidth (DE/US/NL/FR/SE are the biggest),
+  # so circuits are slower and you blend into a much smaller crowd.
+  if [[ "$EXCLUDE_14EYES" != "true" ]]; then
+    local _X=""
+    read -rp "  Exclude 14-Eyes exit countries? (slower, smaller exit pool) [y/N]: " _X || _X=""
+    [[ "${_X,,}" == y* ]] && EXCLUDE_14EYES="true"
+  fi
+  local EXIT_EXCLUDE_CONF="# (none — full exit pool; set EXCLUDE_14EYES=\"true\" in ${CONFIG_FILE} to restrict)"
+  if [[ "$EXCLUDE_14EYES" == "true" ]]; then
+    EXIT_EXCLUDE_CONF=$'ExcludeExitNodes {US},{GB},{AU},{CA},{NZ},{FR},{DE},{SE},{NO},{DK},{NL},{BE},{IT},{ES}\nStrictNodes 1'
+  fi
+
   # Write torrc
   cp /etc/tor/torrc "${BACKUP_DIR}/torrc.bak" 2>/dev/null || true
   cat > /etc/tor/torrc << EOF
-# SPECTER v10.11.0 — Tor Configuration
+# SPECTER v10.11.1 — Tor Configuration
 
 # SOCKS proxy
 SocksPort 127.0.0.1:9050 IsolateDestAddr IsolateDestPort
@@ -1622,21 +1714,20 @@ MaxCircuitDirtiness 300
 CircuitBuildTimeout 15
 EnforceDistinctSubnets 1
 
-# Guard node pinning
-NumEntryGuards 3
+# Guard node pinning (Tor's default single primary guard — 3 guards
+# triples exposure to a malicious guard)
 GuardLifetime 720 days
 
-# Exit country restrictions (avoid 14-Eyes)
-ExcludeExitNodes {US},{GB},{AU},{CA},{NZ},{FR},{DE},{SE},{NO},{DK},{NL},{BE},{IT},{ES}
-StrictNodes 1
+# Exit country restrictions
+${EXIT_EXCLUDE_CONF}
 
 # Performance
 AvoidDiskWrites 1
 DataDirectory /var/lib/tor
 
-# Stream isolation — one circuit per destination
-IsolateClientAddr 1
-IsolateClientProtocol 1
+# Stream isolation is set per-port on the SocksPort lines above.
+# (IsolateClientAddr / IsolateClientProtocol are SocksPort flags — as standalone
+#  lines they are unknown options and Tor refused to start.)
 
 # Disable unsafe features
 ClientOnly 1
@@ -1647,8 +1738,23 @@ ProtocolWarnings 1
 ${BRIDGE_CONF}
 EOF
 
-  # Start Tor
-  systemctl enable --now tor 2>/dev/null || tor -f /etc/tor/torrc & sleep 3
+  # Validate first — a bad torrc otherwise leaves Tor dead with no hint why
+  if command -v tor &>/dev/null; then
+    local _DEF=() _TORERR
+    [[ -f /usr/share/tor/tor-service-defaults-torrc ]] && \
+      _DEF=(--defaults-torrc /usr/share/tor/tor-service-defaults-torrc)
+    _TORERR=$(tor ${_DEF[@]+"${_DEF[@]}"} -f /etc/tor/torrc --verify-config 2>&1 \
+               | grep -E '\[err\]' | head -2) || true
+    [[ -n "$_TORERR" ]] && warn "torrc validation: ${_TORERR}"
+  fi
+
+  # Start Tor — restart (not `enable --now`) so a running Tor actually loads the
+  # new torrc. (Old line `a || b & sleep 3` also backgrounded the whole thing.)
+  systemctl enable tor &>/dev/null || true
+  if ! systemctl restart tor &>/dev/null; then
+    pgrep -x tor &>/dev/null || tor -f /etc/tor/torrc --RunAsDaemon 1 &>/dev/null || true
+  fi
+  sleep 3
 
   # Wait for Tor to bootstrap (up to 45 seconds)
   local TRIES=0
@@ -1664,6 +1770,8 @@ EOF
   done
 
   ok "Tor configured: SOCKS=9050, Trans=9040, DNS=5353, Control=9051"
+  [[ "$EXCLUDE_14EYES" == "true" ]] && ok "Exit nodes: 14-Eyes countries excluded" \
+    || ok "Exit nodes: full pool (14-Eyes exclusion off)"
   [[ "$USE_BRIDGES" == "y" ]] && ok "Bridges: enabled (${BRIDGE_CHOICE})" || ok "Direct Tor connection"
   timeline "Tor configured"
 }
@@ -1678,7 +1786,13 @@ check_guard_reputation() {
     return 0
   fi
 
-  local GUARDS; GUARDS=$(grep "^EntryGuard " "$STATE_FILE" 2>/dev/null | awk '{print $2}')
+  # Tor >= 0.3 writes "Guard in=default rsa_id=<FPR> ... confirmed_on=..." —
+  # the old "EntryGuard" format no longer exists, so this always found nothing
+  local GUARDS
+  GUARDS=$(grep -E '^Guard .*confirmed_on=' "$STATE_FILE" 2>/dev/null \
+             | grep -oE 'rsa_id=[0-9A-F]{40}' | cut -d= -f2) || true
+  [[ -z "$GUARDS" ]] && { GUARDS=$(grep -E '^EntryGuard ' "$STATE_FILE" 2>/dev/null \
+             | awk '{print $3}') || true; }
   if [[ -z "$GUARDS" ]]; then
     warn "No guard nodes found in state file"
     return 0
@@ -1687,26 +1801,23 @@ check_guard_reputation() {
   echo ""
   echo -e "  ${BOLD}Current Guard Nodes:${RESET}"
   while IFS= read -r GUARD; do
-    local STATUS
-    STATUS=$(torsocks curl -sf --max-time 10 \
-      "https://metrics.torproject.org/rs.html#search/${GUARD}" 2>/dev/null | \
-      grep -i "running\|down\|stable" | head -1 | sed 's/<[^>]*>//g' | xargs || echo "unknown")
+    # Onionoo = the machine-readable backend of Relay Search (the old
+    # rs.html#search/... URL only returned a JS shell; #fragments never reach the server)
+    local STATUS J
+    J=$(curl -sf --socks5-hostname 127.0.0.1:9050 --max-time 20 \
+      "https://onionoo.torproject.org/details?lookup=${GUARD}&fields=nickname,running,flags" \
+      2>/dev/null) || J=""
+    if   [[ -z "$J" ]];                       then STATUS="unknown (lookup failed)"
+    elif ! grep -q '"nickname"' <<< "$J";     then STATUS="NOT IN CONSENSUS"
+    elif grep -q '"BadExit"' <<< "$J";        then STATUS="FLAGGED BadExit"
+    elif grep -q '"running":true' <<< "$J";   then
+      STATUS="running · $(grep -oE '"flags":\[[^]]*\]' <<< "$J" | sed 's/"flags"://; s/[]["]//g')"
+    else STATUS="DOWN"; fi
     echo -e "  ${CYAN}$GUARD${RESET} — $STATUS"
   done <<< "$GUARDS"
 
-  # Check against known-bad node lists
-  local BAD_NODES_URL="https://www.dan.me.uk/torlist/"
-  local BAD_LIST
-  BAD_LIST=$(torsocks curl -sf --max-time 15 "$BAD_NODES_URL" 2>/dev/null | head -500 || echo "")
-
-  if [[ -n "$BAD_LIST" ]]; then
-    while IFS= read -r GUARD; do
-      if echo "$BAD_LIST" | grep -q "$GUARD"; then
-        error "GUARD $GUARD found in suspicious exit list!"
-        notify "OPSEC Alert" "Guard node $GUARD flagged!" "critical"
-      fi
-    done <<< "$GUARDS"
-  fi
+  # (The old "known-bad list" was dan.me.uk/torlist — a list of *every* relay's
+  #  IP address, which a fingerprint can never match. Onionoo flags above replace it.)
 
   ok "Guard reputation check complete"
 }
@@ -1737,8 +1848,13 @@ setup_killswitch() {
   iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
 
   # Allow Tor process OUTPUT (only tor user)
-  iptables -A OUTPUT -m owner --uid-owner debian-tor -j ACCEPT 2>/dev/null || \
-  iptables -A OUTPUT -m owner --uid-owner tor -j ACCEPT 2>/dev/null || true
+  local TOR_USER; TOR_USER=$(_tor_user)
+  iptables -A OUTPUT -m owner --uid-owner "$TOR_USER" -j ACCEPT 2>/dev/null || true
+
+  # DHCP lease renewals — without these the lease silently expires after a few
+  # hours and the machine drops off the network (Tor included)
+  iptables -A OUTPUT -p udp --sport 68 --dport 67 -j ACCEPT
+  iptables -A INPUT  -p udp --sport 67 --dport 68 -j ACCEPT
 
   # Allow DNS to Tor resolver only
   iptables -A OUTPUT -d 127.0.0.1 -p udp --dport 5353 -j ACCEPT
@@ -1749,22 +1865,24 @@ setup_killswitch() {
   iptables -A OUTPUT -d 127.0.0.1 -p tcp --dport 9052 -j ACCEPT
   iptables -A OUTPUT -d 127.0.0.1 -p tcp --dport 9051 -j ACCEPT
 
-  # Transparent proxy redirect — all TCP except Tor process
-  iptables -t nat -A OUTPUT ! -o lo \
-    -m owner ! --uid-owner debian-tor \
-    -p tcp -j REDIRECT --to-port 9040 2>/dev/null || true
-
-  # DNS redirect through Tor
+  # DNS redirect through Tor (before the TCP catch-all so TCP/53 reaches DNSPort)
   iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-port 5353 2>/dev/null || true
   iptables -t nat -A OUTPUT -p tcp --dport 53 -j REDIRECT --to-port 5353 2>/dev/null || true
 
-  # ── IPv6 — total block ──────────────────────────────────
-  ip6tables -F; ip6tables -X
-  ip6tables -P INPUT   DROP
-  ip6tables -P FORWARD DROP
-  ip6tables -P OUTPUT  DROP
-  ip6tables -A INPUT  -i lo -j ACCEPT
-  ip6tables -A OUTPUT -o lo -j ACCEPT
+  # Transparent proxy redirect — all TCP except Tor process
+  iptables -t nat -A OUTPUT ! -o lo \
+    -m owner ! --uid-owner "$TOR_USER" \
+    -p tcp -j REDIRECT --to-port 9040 2>/dev/null || true
+
+  # ── IPv6 — total block (skip cleanly if the kernel has no IPv6 stack) ──
+  if ip6tables -L -n &>/dev/null; then
+    ip6tables -F; ip6tables -X
+    ip6tables -P INPUT   DROP
+    ip6tables -P FORWARD DROP
+    ip6tables -P OUTPUT  DROP
+    ip6tables -A INPUT  -i lo -j ACCEPT
+    ip6tables -A OUTPUT -o lo -j ACCEPT
+  fi
 
   ok "Kill switch: DROP by default, all traffic via Tor, IPv6 blocked"
   timeline "Kill switch activated"
@@ -1779,8 +1897,8 @@ setup_firewall() {
     return 0
   fi
 
-  ufw --force disable  2>/dev/null
-  ufw --force reset    2>/dev/null
+  ufw --force disable  &>/dev/null || true
+  ufw --force reset    &>/dev/null || true
   ufw default deny incoming
   ufw default deny outgoing
   ufw default deny forward
@@ -1798,7 +1916,14 @@ setup_firewall() {
   # OnionShare hidden service port
   ufw allow out to 127.0.0.1 port 8080 proto tcp comment "OnionShare"
 
-  ufw --force enable 2>/dev/null
+  ufw allow out 67/udp comment "DHCP" &>/dev/null || true
+  ufw --force enable &>/dev/null || warn "ufw enable failed"
+
+  # ufw reset/enable can rebuild the built-in chains — make sure Tor's own
+  # egress (the one thing that must get out) is still allowed
+  local TOR_USER; TOR_USER=$(_tor_user)
+  iptables -C OUTPUT -m owner --uid-owner "$TOR_USER" -j ACCEPT &>/dev/null \
+    || iptables -I OUTPUT 1 -m owner --uid-owner "$TOR_USER" -j ACCEPT 2>/dev/null || true
   ok "UFW: deny all → allow Tor ports only"
   timeline "UFW configured"
 }
@@ -1885,7 +2010,7 @@ setup_multihop() {
   fi
 
   # Ensure Tor goes out through WireGuard interface
-  local WG_GW; WG_GW=$(ip route show | grep wg0 | awk '{print $1}' | head -1)
+  local WG_GW; WG_GW=$(ip route show dev wg0 2>/dev/null | awk 'NR==1{print $1}') || true
 
   if [[ -n "$WG_GW" ]]; then
     ok "Multi-hop active: traffic → wg0 → Tor → destination"
@@ -1907,7 +2032,9 @@ setup_i2p() {
     if [[ "$OS_TYPE" =~ ^(ubuntu|debian|kali)$ ]]; then
       apt-get install -y -qq i2p i2p-router 2>/dev/null || true
     fi
-    command -v i2p &>/dev/null || { warn "I2P not available — skipping"; return 0; }
+    # Debian's package ships `i2prouter`, not `i2p`
+    command -v i2p &>/dev/null || command -v i2prouter &>/dev/null \
+      || { warn "I2P not available — skipping"; return 0; }
   fi
 
   # start-i2p command
@@ -2017,7 +2144,7 @@ verify_tor() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: ANONYMITY
+#  SPECTER v10.11.1 — MODULE: ANONYMITY
 #  Identity management · PGP · TOTP · Browser hardening
 #  OnionShare · Hidden service · Noise generator · Circuit rotation
 #  Secure clipboard · Auto-nuke · Signal CLI · Contact book
@@ -2063,8 +2190,7 @@ fi
 
 # New Tor circuit for this identity
 ( sleep 1
-  printf 'AUTHENTICATE ""\r\nNEWNYM\r\nQUIT\r\n' | \
-    nc -q1 127.0.0.1 9051 2>/dev/null | grep -q "250" && \
+  specter-torctl SIGNAL NEWNYM &>/dev/null && \
     echo "[+] New Tor circuit for identity: \$NAME" ) &
 
 echo "[+] Identity created: \$NAME"
@@ -2112,9 +2238,7 @@ NAME="\${1:?Usage: switch-identity <name>}"
 TARGET="${IDENTITY_DIR}/\$NAME"
 [[ -d "\$TARGET" ]] || { echo "[!] Identity '\$NAME' not found"; exit 1; }
 # New Tor circuit
-printf 'AUTHENTICATE ""\r\nNEWNYM\r\nQUIT\r\n' | \
-  nc -q1 127.0.0.1 9051 2>/dev/null | grep -q "250" && \
-  echo "[+] New Tor circuit"
+specter-torctl SIGNAL NEWNYM &>/dev/null && echo "[+] New Tor circuit"
 # Export profile path for browser use
 export OPSEC_IDENTITY="\$NAME"
 export OPSEC_IDENTITY_DIR="\$TARGET"
@@ -2561,8 +2685,7 @@ start_noise() {
         -o /dev/null -A "Mozilla/5.0" 2>/dev/null || true
       # Occasional circuit rotation
       if (( RANDOM % 5 == 0 )); then
-        printf 'AUTHENTICATE ""\r\nNEWNYM\r\nQUIT\r\n' | \
-          nc -q1 127.0.0.1 9051 2>/dev/null || true
+        specter-torctl SIGNAL NEWNYM &>/dev/null || true
       fi
     done
   ) &
@@ -2603,8 +2726,8 @@ setup_circuit_rotation() {
 
   cat > /usr/local/bin/rotate-circuit << 'SCRIPT'
 #!/bin/bash
-printf 'AUTHENTICATE ""\r\nNEWNYM\r\nQUIT\r\n' | nc -q1 127.0.0.1 9051 2>/dev/null | \
-  grep -q "250" && echo "[+] New Tor circuit requested" || echo "[!] Circuit rotation failed"
+specter-torctl SIGNAL NEWNYM >/dev/null \
+  && echo "[+] New Tor circuit requested" || echo "[!] Circuit rotation failed (is Tor running? run as root)"
 sleep 2
 IP=$(curl -sf --socks5-hostname 127.0.0.1:9050 --max-time 10 \
      https://check.torproject.org/api/ip 2>/dev/null | \
@@ -2672,8 +2795,9 @@ SCRIPT
 setup_autonuke_timer() {
   header "AUTO-NUKE INACTIVITY TIMER"
 
-  read -rp "  Auto-nuke after N minutes of inactivity [${AUTONUKE_MINUTES}]: " MINS
+  read -rp "  Auto-nuke after N minutes of inactivity [${AUTONUKE_MINUTES}]: " MINS || MINS=""
   MINS="${MINS:-$AUTONUKE_MINUTES}"
+  [[ "$MINS" =~ ^[1-9][0-9]*$ ]] || { warn "Invalid minutes '${MINS}' — using 60"; MINS=60; }
   AUTONUKE_MINUTES="$MINS"
   local IDLE_MS=$(( MINS * 60 * 1000 ))
 
@@ -2762,7 +2886,7 @@ SCRIPT
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: CRYPTOGRAPHY
+#  SPECTER v10.11.1 — MODULE: CRYPTOGRAPHY
 #  Age encryption · VeraCrypt · LUKS (standard + hidden volume)
 #  Password manager · Secure delete · Key ceremony · Secure notes
 # ================================================================
@@ -3142,7 +3266,7 @@ SCRIPT
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: DOCUMENT SECURITY
+#  SPECTER v10.11.1 — MODULE: DOCUMENT SECURITY
 #  PDF sanitization · Office doc cleaning · Metadata stripping
 #  Safe viewer · Bulk processor · Beacon scanner · File quarantine
 #  Steganography detection
@@ -3671,7 +3795,7 @@ SCRIPT
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: SOURCE PROTECTION
+#  SPECTER v10.11.1 — MODULE: SOURCE PROTECTION
 #  SecureDrop client · Anonymous dropbox · Dead drop system
 #  Source authentication · Communication channels · Session journal
 # ================================================================
@@ -4030,7 +4154,7 @@ SCRIPT
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: EMERGENCY SYSTEMS
+#  SPECTER v10.11.1 — MODULE: EMERGENCY SYSTEMS
 #  Panic button · Dead man's switch · Duress system
 #  Quick-nuke · Session nuke · Decoy setup · Emergency contacts
 # ================================================================
@@ -4102,10 +4226,10 @@ SCRIPT
   chmod +x /usr/local/bin/panic
 
   # Set up keyboard shortcut (if xdotool available)
-  if command -v xdotool &>/dev/null && [[ -n "$DISPLAY" ]]; then
+  if command -v xdotool &>/dev/null && [[ -n "${DISPLAY:-}" ]]; then
     # Add keyboard shortcut via xbindkeys if available
     if command -v xbindkeys &>/dev/null; then
-      cat >> ~/.xbindkeysrc << 'EOF'
+      grep -qs "/usr/local/bin/panic" ~/.xbindkeysrc || cat >> ~/.xbindkeysrc << 'EOF'
 
 # OPSEC Panic Button — Ctrl+Alt+Delete+P
 "/usr/local/bin/panic"
@@ -4129,8 +4253,13 @@ setup_deadmans_switch() {
   header "DEAD MAN'S SWITCH"
 
   echo ""
-  read -rp "  Dead man's switch interval in minutes [${DEADMAN_INTERVAL}m]: " DM_MINS
-  DM_MINS="${DM_MINS:-60}"
+  local DM_DEFAULT=60   # DEADMAN_INTERVAL is in seconds (prompt used to show "3600m")
+  [[ "$DEADMAN_INTERVAL" =~ ^[0-9]+$ ]] && (( DEADMAN_INTERVAL >= 60 )) \
+    && DM_DEFAULT=$(( DEADMAN_INTERVAL / 60 ))
+  read -rp "  Dead man's switch interval in minutes [${DM_DEFAULT}]: " DM_MINS || DM_MINS=""
+  DM_MINS="${DM_MINS:-$DM_DEFAULT}"
+  [[ "$DM_MINS" =~ ^[1-9][0-9]*$ ]] \
+    || { warn "Invalid interval '${DM_MINS}' — using ${DM_DEFAULT}"; DM_MINS="$DM_DEFAULT"; }
   local DM_SECS=$(( DM_MINS * 60 ))
 
   # deadman-start
@@ -4269,7 +4398,7 @@ RAMDISK_MOUNT="${RAMDISK_MOUNT:-/mnt/secure_workspace}"
 echo "[*] Quick nuke in progress..."
 
 # Kill apps
-pkill -9 -f "firefox\|tor-browser\|chromium\|signal" 2>/dev/null || true
+pkill -9 -f "firefox|tor-browser|chromium|signal" 2>/dev/null || true
 
 # Clear clipboard
 DISPLAY=:0 xclip -selection clipboard -i /dev/null 2>/dev/null || true
@@ -4323,14 +4452,14 @@ install_nuke_script() {
   cat > /usr/local/bin/session-nuke << 'SCRIPT'
 #!/bin/bash
 # ================================================================
-#  SESSION NUKE v10.11.0 — Complete session wipe and system restore
+#  SESSION NUKE v10.11.1 — Complete session wipe and system restore
 # ================================================================
 RAMDISK_MOUNT="/mnt/secure_workspace"
 BACKUP_DIR="${RAMDISK_MOUNT}/.backups"
 
 echo ""
 echo -e "\033[1;31m  ╔══════════════════════════════════════════╗"
-echo   "  ║   SESSION NUKE v10.11.0 — ACTIVE        ║"
+echo   "  ║   SESSION NUKE v10.11.1 — ACTIVE        ║"
 echo -e "  ╚══════════════════════════════════════════╝\033[0m"
 echo ""
 
@@ -4367,16 +4496,8 @@ echo "[4/14] Locking encrypted storage..."
 cryptsetup close opsec_vault 2>/dev/null || true
 command -v veracrypt &>/dev/null && veracrypt --text --dismount --all 2>/dev/null || true
 
-# ── Step 5: Wipe RAM disk ──────────────────────────────────────
-echo "[5/14] Wiping RAM disk..."
-if mountpoint -q "$RAMDISK_MOUNT" 2>/dev/null; then
-  find "$RAMDISK_MOUNT" -type f -exec shred -uzn 3 {} \; 2>/dev/null
-  umount -l "$RAMDISK_MOUNT" 2>/dev/null
-  rmdir "$RAMDISK_MOUNT" 2>/dev/null
-fi
-
 # ── Step 6: Restore MAC addresses ─────────────────────────────
-echo "[6/14] Restoring MAC addresses..."
+echo "[5/14] Restoring MAC addresses..."
 if [[ -f "${BACKUP_DIR}/macs.bak" ]]; then
   while read -r IFACE MAC; do
     ip link set "$IFACE" down 2>/dev/null
@@ -4386,41 +4507,54 @@ if [[ -f "${BACKUP_DIR}/macs.bak" ]]; then
 fi
 
 # ── Step 7: Restore hostname ───────────────────────────────────
-echo "[7/14] Restoring hostname..."
+echo "[6/14] Restoring hostname..."
 if [[ -f "${BACKUP_DIR}/hostname.bak" ]]; then
   hostnamectl set-hostname "$(cat "${BACKUP_DIR}/hostname.bak")" 2>/dev/null || true
 fi
+[[ -f "${BACKUP_DIR}/hosts.bak" ]] && cp "${BACKUP_DIR}/hosts.bak" /etc/hosts 2>/dev/null
+[[ -f "${BACKUP_DIR}/machine-id.bak" ]] && cp "${BACKUP_DIR}/machine-id.bak" /etc/machine-id 2>/dev/null
 
 # ── Step 8: Restore DNS ────────────────────────────────────────
-echo "[8/14] Restoring DNS..."
+echo "[7/14] Restoring DNS..."
 chattr -i /etc/resolv.conf 2>/dev/null || true
 [[ -f "${BACKUP_DIR}/resolv.conf.bak" ]] && \
   cp "${BACKUP_DIR}/resolv.conf.bak" /etc/resolv.conf 2>/dev/null
 systemctl start systemd-resolved 2>/dev/null || true
 
 # ── Step 9: Flush iptables ─────────────────────────────────────
-echo "[9/14] Flushing firewall rules..."
+echo "[8/14] Flushing firewall rules..."
 iptables -F; iptables -t nat -F; iptables -X
 iptables -P INPUT ACCEPT; iptables -P OUTPUT ACCEPT; iptables -P FORWARD ACCEPT
 ip6tables -F; ip6tables -X
 ip6tables -P INPUT ACCEPT; ip6tables -P OUTPUT ACCEPT
 
 # ── Step 10: Stop Tor ──────────────────────────────────────────
-echo "[10/14] Stopping Tor..."
+echo "[9/14] Stopping Tor..."
 systemctl stop tor 2>/dev/null || pkill -9 tor 2>/dev/null
 cp "${BACKUP_DIR}/torrc.bak" /etc/tor/torrc 2>/dev/null || true
 
 # ── Step 11: Re-enable swap ────────────────────────────────────
-echo "[11/14] Re-enabling swap..."
+echo "[10/14] Re-enabling swap..."
 cp "${BACKUP_DIR}/fstab.bak" /etc/fstab 2>/dev/null || true
 sed -i 's/^#OPSEC_DISABLED //' /etc/fstab 2>/dev/null || true
 swapon -a 2>/dev/null || true
 
 # ── Step 12: Restore timezone ──────────────────────────────────
-echo "[12/14] Restoring timezone..."
+echo "[11/14] Restoring timezone..."
 if [[ -f "${BACKUP_DIR}/timezone.bak" ]]; then
   timedatectl set-timezone "$(cat "${BACKUP_DIR}/timezone.bak")" 2>/dev/null || true
   timedatectl set-ntp true 2>/dev/null || true
+fi
+
+# ── Step 12: Wipe RAM disk ─────────────────────────────────────
+# Must run AFTER the restore steps: BACKUP_DIR lives on the RAM disk, so wiping
+# it first (old step 5) left DNS pointing at a stopped Tor, the random MAC /
+# hostname in place and the timezone unrestored — i.e. no network after "restore".
+echo "[12/14] Wiping RAM disk..."
+if mountpoint -q "$RAMDISK_MOUNT" 2>/dev/null; then
+  find "$RAMDISK_MOUNT" -type f -exec shred -uzn 3 {} \; 2>/dev/null
+  umount -l "$RAMDISK_MOUNT" 2>/dev/null
+  rmdir "$RAMDISK_MOUNT" 2>/dev/null
 fi
 
 # ── Step 13: Wipe logs and temp files ─────────────────────────
@@ -4574,7 +4708,7 @@ physical_opsec_checklist() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: MONITORING
+#  SPECTER v10.11.1 — MODULE: MONITORING
 #  Leak monitor · LAN monitor · Anomaly detector
 #  Correlation attack detector · Beacon scanner · Integrity check
 #  Hardware tamper detection · System integrity
@@ -4887,10 +5021,9 @@ start_corr() {
       TS=\$(date '+%H:%M:%S')
 
       # Check 1: Guard nodes appeared in multiple positions (sybil attack)
-      CIRCUIT_INFO=\$(printf 'AUTHENTICATE ""\r\nGETINFO circuit-status\r\nQUIT\r\n' | \
-        nc -q2 127.0.0.1 9051 2>/dev/null || echo "")
+      CIRCUIT_INFO=\$(specter-torctl GETINFO circuit-status 2>/dev/null || echo "")
       if [[ -n "\$CIRCUIT_INFO" ]]; then
-        CIRCUIT_COUNT=\$(echo "\$CIRCUIT_INFO" | grep -c "^250-circuit")
+        CIRCUIT_COUNT=\$(echo "\$CIRCUIT_INFO" | grep -c " BUILT ")
         echo "[\$TS] Active circuits: \$CIRCUIT_COUNT" >> "\$LOG"
         (( CIRCUIT_COUNT > 20 )) && \
           echo "[\$TS] [!] Unusually high circuit count: \$CIRCUIT_COUNT" >> "\$LOG"
@@ -5107,7 +5240,7 @@ SCRIPT
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: TOOLS
+#  SPECTER v10.11.1 — MODULE: TOOLS
 #  OPSEC score (25 checks) · Dashboard · Route visualizer
 #  Profile manager · HTML + text report · Risk assessment
 #  OPSEC checklist · Metadata tools
@@ -5255,7 +5388,8 @@ show_dashboard() {
 
     # Score
     local SCORE_RAW
-    SCORE_RAW=$(calculate_opsec_score | head -1)
+    SCORE_RAW=$(calculate_opsec_score 2>/dev/null) || true
+    SCORE_RAW="${SCORE_RAW%%$'\n'*}"; SCORE_RAW="${SCORE_RAW:-0}"
     local COLOR
     if   (( SCORE_RAW >= 85 )); then COLOR="${GREEN}"
     elif (( SCORE_RAW >= 60 )); then COLOR="${YELLOW}"
@@ -5287,7 +5421,7 @@ show_dashboard() {
     printf "  %-25s %s\n" "Swap:" "$(swapon --show 2>/dev/null | wc -l | awk '{print ($1==0?"disabled":"ACTIVE ⚠")}')"
     printf "  %-25s %s\n" "RAM disk:" "$(mountpoint -q "$RAMDISK_MOUNT" 2>/dev/null && echo "mounted" || echo "NOT mounted")"
     printf "  %-25s %s\n" "WireGuard (wg0):" "$(ip link show wg0 &>/dev/null && echo "UP" || echo "down")"
-    printf "  %-25s %s\n" "I2P:" "$(pgrep -f "i2p\|i2prouter" &>/dev/null && echo "running" || echo "stopped")"
+    printf "  %-25s %s\n" "I2P:" "$(pgrep -f "i2p|i2prouter" &>/dev/null && echo "running" || echo "stopped")"
     printf "  %-25s %s\n" "Noise generator:" "$([[ -f "$NOISE_PID" ]] && kill -0 "$(cat "$NOISE_PID")" 2>/dev/null && echo "active" || echo "stopped")"
     printf "  %-25s %s\n" "Leak monitor:" "$([[ -f "$LEAK_MON_PID" ]] && kill -0 "$(cat "$LEAK_MON_PID")" 2>/dev/null && echo "running" || echo "stopped")"
     printf "  %-25s %s\n" "Dead man switch:" "$([[ -f "$DEADMAN_PID" ]] && kill -0 "$(cat "$DEADMAN_PID")" 2>/dev/null && echo "ACTIVE" || echo "off")"
@@ -5313,7 +5447,7 @@ echo ""
 # Detect active components
 WG_ACTIVE=$(ip link show wg0 &>/dev/null && echo "YES" || echo "NO")
 TOR_ACTIVE=$(pgrep -x tor &>/dev/null && echo "YES" || echo "NO")
-I2P_ACTIVE=$(pgrep -f "i2p\|i2prouter" &>/dev/null && echo "YES" || echo "NO")
+I2P_ACTIVE=$(pgrep -f "i2p|i2prouter" &>/dev/null && echo "YES" || echo "NO")
 
 EXIT_IP=$(curl -sf --socks5-hostname 127.0.0.1:9050 --max-time 10 \
   https://ifconfig.me 2>/dev/null || echo "?")
@@ -5488,7 +5622,7 @@ echo "[*] Generating OPSEC report..."
 # Text report
 {
 echo "════════════════════════════════════════════════════════"
-echo " SPECTER v10.11.0 — SESSION REPORT"
+echo " SPECTER v10.11.1 — SESSION REPORT"
 echo " Generated: \$(date '+%Y-%m-%d %H:%M:%S UTC')"
 echo "════════════════════════════════════════════════════════"
 echo ""
@@ -5563,7 +5697,7 @@ pre{background:#111;padding:15px;border:1px solid #333;overflow:auto}
 </style>
 </head>
 <body>
-<h1>SPECTER v10.11.0 — Session Report</h1>
+<h1>SPECTER v10.11.1 — Session Report</h1>
 HTML
 echo "<p>Generated: \$(date '+%Y-%m-%d %H:%M:%S UTC')</p>" >> "\$HTML_REPORT"
 echo "<h2>OPSEC Score</h2><pre>" >> "\$HTML_REPORT"
@@ -5723,7 +5857,7 @@ print_opsec_checklist() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: POWER EXTRAS
+#  SPECTER v10.11.1 — MODULE: POWER EXTRAS
 #  10 small but critical additions:
 #
 #  exit-watch        — real-time Tor exit IP change detector
@@ -5819,59 +5953,21 @@ setup_bad_exit_block() {
 
   cat > /usr/local/bin/bad-exit-block << 'SCRIPT'
 #!/bin/bash
-BLOCKLIST_FILE="/tmp/opsec_bad_exits.txt"
-BLOCKED=0
-
-echo "[*] Fetching known malicious Tor exit node blocklist..."
-
-# Fetch via Tor (meta-protection: using Tor to fetch Tor blocklist)
-FETCH_CMD="curl -sf --socks5-hostname 127.0.0.1:9050 --max-time 30"
-$FETCH_CMD "https://www.dan.me.uk/torlist/?exit" \
-  -o "$BLOCKLIST_FILE" 2>/dev/null || \
-$FETCH_CMD "https://check.torproject.org/cgi-bin/TorBulkExitList.py?ip=1.1.1.1" \
-  -o "$BLOCKLIST_FILE" 2>/dev/null || {
-  echo "[!] Could not fetch blocklist via Tor — trying clearnet"
-  curl -sf --max-time 20 "https://www.dan.me.uk/torlist/?exit" \
-    -o "$BLOCKLIST_FILE" 2>/dev/null || {
-    echo "[!] Blocklist fetch failed — using cached or skipping"
-    exit 1
-  }
-}
-
-COUNT=$(grep -cE '^[0-9]+\.' "$BLOCKLIST_FILE" 2>/dev/null || echo 0)
-echo "[+] Fetched $COUNT exit node IPs"
-
-# Apply as iptables OUTPUT DROP rules (prevent routing to bad exits)
-# Note: This affects pre-Tor traffic; Tor itself chooses exit nodes.
-# Real protection: inject into Tor's ExcludeExitNodes
-
-if [[ $COUNT -gt 0 ]]; then
-  # Add to Tor's exclude list dynamically
-  EXCLUDES=$(grep -E '^[0-9]+\.' "$BLOCKLIST_FILE" 2>/dev/null | head -100 | \
-    awk '{printf "{%s},",$1}' | sed 's/,$//')
-
-  if [[ -n "$EXCLUDES" ]]; then
-    # Send to Tor controller
-    printf "AUTHENTICATE \"\"\r\nSETCONF ExcludeExitNodes=${EXCLUDES}\r\nSETCONF StrictNodes=1\r\nQUIT\r\n" | \
-      nc -q2 127.0.0.1 9051 2>/dev/null | grep -q "250" && \
-      echo "[+] Injected $(echo "$EXCLUDES" | tr ',' '\n' | wc -l) bad exits into Tor ExcludeExitNodes" || \
-      echo "[!] Tor controller not responding — add manually to torrc"
-  fi
-
-  # Also block via iptables (belt-and-suspenders)
-  while IFS= read -r IP; do
-    [[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-    iptables -I OUTPUT -d "$IP" -j DROP 2>/dev/null && ((BLOCKED++)) || true
-  done < <(grep -E '^[0-9]+\.' "$BLOCKLIST_FILE" 2>/dev/null | head -200)
-
-  echo "[+] Blocked $BLOCKED bad exit IPs via iptables"
+# Exclude relays flagged BadExit by the Tor directory authorities.
+# (The old version fetched the list of *all* exits, injected IPs using
+#  {country-code} syntax and iptables-dropped up to 200 relays — possibly
+#  including your own guard. exit-feed-update now does this properly.)
+if [[ -x /usr/local/bin/exit-feed-update ]]; then
+  echo "[*] Fetching BadExit relays from Onionoo over Tor..."
+  /usr/local/bin/exit-feed-update && echo "[+] Bad exit protection active" \
+    || { echo "[!] Update failed — see /var/log/exit-feed-update.log"; exit 1; }
+else
+  echo "[!] exit-feed-update missing — run: specter.sh --full"; exit 1
 fi
-
-echo "[+] Bad exit protection active"
 SCRIPT
   chmod +x /usr/local/bin/bad-exit-block
 
-  ok "bad-exit-block: auto-block malicious Tor exits (blocklist + iptables)"
+  ok "bad-exit-block: exclude BadExit-flagged relays (Onionoo, via exit-feed-update)"
   timeline "Bad exit blocker installed"
 }
 
@@ -5897,15 +5993,22 @@ start_rotate() {
     while true; do
       sleep "\$INTERVAL"
       TS=\$(date '+%H:%M:%S')
-      IFACES=\$(ip link show | awk '/^[0-9]/{print \$2}' | tr -d ':' | grep -v lo)
+      IFACES=\$(for d in /sys/class/net/*; do [[ -e "\$d/device" ]] && basename "\$d"; done)
+      UPLINK=\$(ip route show default 2>/dev/null | awk '/default/{print \$5; exit}')
       for IFACE in \$IFACES; do
+        # Re-MACing the live uplink drops the Wi-Fi association and every Tor
+        # circuit each cycle — skip it unless asked for (ROTATE_UPLINK=1)
+        if [[ "\$IFACE" == "\$UPLINK" && "\${ROTATE_UPLINK:-0}" != "1" ]]; then
+          echo "[\$TS] skip \$IFACE (active uplink — ROTATE_UPLINK=1 mac-rotate start to include)" >> "\$LOG"
+          continue
+        fi
         OLD=\$(ip link show "\$IFACE" 2>/dev/null | awk '/link\/ether/{print \$2}')
         ip link set "\$IFACE" down 2>/dev/null
         if command -v macchanger &>/dev/null; then
           NEW=\$(macchanger -r "\$IFACE" 2>/dev/null | grep "New MAC" | awk '{print \$3}')
         else
           NEW=\$(printf '%02x:%02x:%02x:%02x:%02x:%02x' \
-            \$((RANDOM%256&0xfe)) \$((RANDOM%256)) \$((RANDOM%256)) \
+            \$(( (RANDOM%256 & 0xfc) | 0x02 )) \$((RANDOM%256)) \$((RANDOM%256)) \
             \$((RANDOM%256))     \$((RANDOM%256)) \$((RANDOM%256)))
           ip link set "\$IFACE" address "\$NEW" 2>/dev/null
         fi
@@ -5927,7 +6030,7 @@ case "\$ACTION" in
   start)  start_rotate ;;
   stop)   stop_rotate ;;
   now)
-    IFACES=\$(ip link show | awk '/^[0-9]/{print \$2}' | tr -d ':' | grep -v lo)
+    IFACES=\$(for d in /sys/class/net/*; do [[ -e "\$d/device" ]] && basename "\$d"; done)
     for IFACE in \$IFACES; do
       ip link set "\$IFACE" down 2>/dev/null
       macchanger -r "\$IFACE" 2>/dev/null | grep "New MAC"
@@ -5935,7 +6038,8 @@ case "\$ACTION" in
     done
     ;;
   log)    tail -20 "\$LOG" 2>/dev/null ;;
-  *)      echo "Usage: mac-rotate <start [interval_secs]|stop|now|log>" ;;
+  *)      echo "Usage: mac-rotate <start [interval_secs]|stop|now|log>"
+          echo "       (daemon skips the active uplink; ROTATE_UPLINK=1 mac-rotate start to include it)" ;;
 esac
 SCRIPT
   chmod +x /usr/local/bin/mac-rotate
@@ -6452,7 +6556,8 @@ net.ipv4.tcp_max_syn_backlog = 2048
 net.ipv4.icmp_echo_ignore_all = 1
 EOF
 
-  sysctl --system -q 2>/dev/null || sysctl -p /etc/sysctl.d/99-opsec-tcp-harden.conf 2>/dev/null
+  sysctl --system -q 2>/dev/null || sysctl -p /etc/sysctl.d/99-opsec-tcp-harden.conf 2>/dev/null \
+    || warn "Some TCP parameters are not supported by this kernel (the rest were applied)"
 
   ok "TCP/IP hardened: TTL=${RAND_TTL} | timestamps=off | SACK=off | no ping response"
   ok "OS fingerprinting (nmap -O, p0f) significantly defeated"
@@ -6490,17 +6595,17 @@ setup_v10_5_extras() {
   header "v10.5 POWER EXTRAS"
   timeline "v10.5 extras setup started"
 
-  setup_exit_watch
-  setup_bad_exit_block
-  setup_mac_rotate_daemon
-  setup_proc_isolate
-  setup_leak_test
-  setup_ram_shred
-  setup_metadata_check
-  setup_conn_watch
-  setup_opsec_status
-  setup_tcp_harden
-  patch_main_menu_extras
+  _run_step setup_exit_watch
+  _run_step setup_bad_exit_block
+  _run_step setup_mac_rotate_daemon
+  _run_step setup_proc_isolate
+  _run_step setup_leak_test
+  _run_step setup_ram_shred
+  _run_step setup_metadata_check
+  _run_step setup_conn_watch
+  _run_step setup_opsec_status
+  _run_step setup_tcp_harden
+  _run_step patch_main_menu_extras
 
   # Auto-start exit watch and MAC rotate
   exit-watch start 2>/dev/null || true
@@ -6528,7 +6633,7 @@ setup_v10_5_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: ADVANCED EXTRAS
+#  SPECTER v10.11.1 — MODULE: ADVANCED EXTRAS
 #  1.  USB Dead Man's Key       6.  Secure NTP (Tor)
 #  2.  Secure Comms (Matrix)    7.  Screen Guard
 #  3.  Air-Gap QR Transfer      8.  Exit Feed Auto-Update
@@ -6557,6 +6662,14 @@ setup_usb_key() {
   # ── Insert trigger (udev runs this when USB is plugged in) ─
   cat > "$INSERT" << 'SCRIPT'
 #!/bin/bash
+# udev runs RUN+= programs with a minimal PATH (no /usr/local/bin), sandboxed,
+# and kills them plus anything they spawn when the event ends — hand off to a
+# transient systemd unit straight away.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [[ -z "${SPECTER_DETACHED:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
+  systemd-run --no-block --collect --quiet -p KillMode=process \
+    --setenv=SPECTER_DETACHED=1 "$(readlink -f "$0")" "$@" && exit 0
+fi
 LOG=/var/log/opsec-key.log
 TS="[$(date '+%Y-%m-%d %H:%M:%S')]"
 exec >> "$LOG" 2>&1
@@ -6565,7 +6678,7 @@ echo "$TS USB key INSERTED — activating session"
 # 1. Ensure Tor is running
 pgrep -x tor > /dev/null || \
   systemctl start tor 2>/dev/null || \
-  tor --quiet --RunAsDaemon 1 --PidFile /var/run/tor.pid &
+  tor --quiet --RunAsDaemon 1 --PidFile /var/run/tor.pid
 sleep 2
 
 # 2. Kill switch — block all non-Tor traffic
@@ -6580,6 +6693,8 @@ iptables -A OUTPUT -o lo -j ACCEPT
 iptables -A INPUT  -m state --state ESTABLISHED,RELATED -j ACCEPT
 iptables -A OUTPUT -m owner --uid-owner debian-tor -j ACCEPT
 iptables -A OUTPUT -m owner --uid-owner tor          -j ACCEPT
+iptables -A OUTPUT -p udp --sport 68 --dport 67 -j ACCEPT   # DHCP renewals
+iptables -A INPUT  -p udp --sport 67 --dport 68 -j ACCEPT
 ip6tables -P INPUT   DROP 2>/dev/null
 ip6tables -P FORWARD DROP 2>/dev/null
 ip6tables -P OUTPUT  DROP 2>/dev/null
@@ -6594,7 +6709,7 @@ fi
 
 # 4. Randomize MAC addresses
 if command -v macchanger > /dev/null; then
-  for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -v lo); do
+  for iface in $(for d in /sys/class/net/*; do [[ -e "$d/device" ]] && basename "$d"; done); do
     ip link set "$iface" down 2>/dev/null
     macchanger -r "$iface" 2>/dev/null || true
     ip link set "$iface" up   2>/dev/null
@@ -6614,6 +6729,14 @@ SCRIPT
   # ── Remove trigger (udev runs this when USB is pulled out) ─
   cat > "$REMOVE" << 'SCRIPT'
 #!/bin/bash
+# udev runs RUN+= programs with a minimal PATH (no /usr/local/bin), sandboxed,
+# and kills them plus anything they spawn when the event ends — hand off to a
+# transient systemd unit straight away.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [[ -z "${SPECTER_DETACHED:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
+  systemd-run --no-block --collect --quiet -p KillMode=process \
+    --setenv=SPECTER_DETACHED=1 "$(readlink -f "$0")" "$@" && exit 0
+fi
 LOG=/var/log/opsec-key.log
 TS="[$(date '+%Y-%m-%d %H:%M:%S')]"
 exec >> "$LOG" 2>&1
@@ -6621,20 +6744,19 @@ echo "$TS USB key REMOVED — NUKING SESSION"
 
 wall "$(printf '\n[OPSEC KEY REMOVED] NUKING SESSION NOW\n')" 2>/dev/null
 
-if   command -v session-nuke > /dev/null; then session-nuke
-elif command -v quick-nuke   > /dev/null; then quick-nuke
+# "auto" skips the interactive YES prompt — udev's stdin is /dev/null, so the
+# nuke used to read an empty answer and abort. (PATH also lacked /usr/local/bin,
+# which sent it to a fallback that ran `pkill -KILL -u root` — killing itself —
+# and then opened the firewall.)
+if   [[ -x /usr/local/bin/session-nuke ]]; then /usr/local/bin/session-nuke auto
+elif [[ -x /usr/local/bin/quick-nuke   ]]; then /usr/local/bin/quick-nuke auto
 else
-  # Bare-minimum fallback
-  pkill -KILL -u root 2>/dev/null &
-  sleep 1
+  # Bare-minimum fallback — fail CLOSED
+  pkill -9 -f "firefox|tor-browser|chromium|signal" 2>/dev/null || true
   find /mnt/secure_workspace -type f -exec shred -uzn3 {} \; 2>/dev/null
-  umount -f /mnt/secure_workspace 2>/dev/null
+  umount -lf /mnt/secure_workspace 2>/dev/null
+  iptables -P INPUT DROP; iptables -P OUTPUT DROP; iptables -P FORWARD DROP
   iptables -F
-  iptables -P INPUT   ACCEPT
-  iptables -P OUTPUT  ACCEPT
-  iptables -P FORWARD ACCEPT
-  history -c
-  cat /dev/null > ~/.bash_history 2>/dev/null
 fi
 
 echo "$TS Nuke complete"
@@ -6659,15 +6781,31 @@ CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 echo -e "${BOLD}${CYAN}  USB DEAD MAN'S KEY — FORMAT TOOL${RESET}\n"
 echo -e "${YELLOW}  WARNING: Selected USB drive will be COMPLETELY ERASED${RESET}\n"
 echo "  Available block devices:"
-lsblk -d -o NAME,SIZE,VENDOR,MODEL,TRAN 2>/dev/null | grep -iv "disk\|loop" || \
-  lsblk -d -o NAME,SIZE,MODEL
+# (old filter `grep -iv "disk"` also hid every SanDisk-branded stick)
+lsblk -d -e 7 -o NAME,SIZE,VENDOR,MODEL,TRAN,RM 2>/dev/null || lsblk -d -o NAME,SIZE,MODEL
 echo ""
 read -rp "  Enter device name (e.g. sdb, sdc): " DEV
 DEV="${DEV#/dev/}"
 
 [[ -z "$DEV" ]]          && echo -e "${RED}  No device entered.${RESET}"  && exit 1
 [[ ! -b "/dev/$DEV" ]]   && echo -e "${RED}  /dev/$DEV not found.${RESET}" && exit 1
-[[ "$DEV" == "sda" ]]    && echo -e "${RED}  Refusing to wipe sda (likely your main disk).${RESET}" && exit 1
+[[ "$(lsblk -dno TYPE "/dev/$DEV" 2>/dev/null)" == "disk" ]] \
+  || { echo -e "${RED}  /dev/$DEV is not a whole disk.${RESET}"; exit 1; }
+
+# Refuse any disk with something mounted on it (covers the system disk whatever
+# its name — the old check only refused "sda", so nvme0n1/vda were fair game).
+# Desktop auto-mounts of a removable stick under /media are unmounted for you.
+MOUNTS=$(lsblk -nro MOUNTPOINT "/dev/$DEV" 2>/dev/null | grep -v '^$')
+if [[ -n "$MOUNTS" ]]; then
+  if [[ "$(lsblk -dno RM "/dev/$DEV" | tr -d ' ')" == "1" ]] && \
+     ! grep -qvE '^/(media|run/media)/' <<< "$MOUNTS"; then
+    echo "  Unmounting auto-mounted partitions..."
+    while IFS= read -r M; do umount "$M" || exit 1; done <<< "$MOUNTS"
+  else
+    echo -e "${RED}  Refusing: /dev/$DEV is in use (mounted: $(tr '\n' ' ' <<< "$MOUNTS"))${RESET}"
+    exit 1
+  fi
+fi
 
 echo -e "\n${RED}  FINAL WARNING: ALL DATA on /dev/$DEV will be DESTROYED${RESET}"
 read -rp "  Type YES to confirm: " CONFIRM
@@ -7376,44 +7514,51 @@ setup_exit_autoupdate() {
   # The update worker
   cat > "$UPDATER" << 'SCRIPT'
 #!/bin/bash
+# Exclude relays the directory authorities flagged BadExit (Onionoo, over Tor).
+# Country exclusions ({cc}) already in torrc are kept.
+#
+# The previous version fell back to dan.me.uk's list of ALL exits and wrote
+# "ExcludeExitNodes {1.2.3.4,5.6.7.8,...}" — invalid ({} is country-code
+# syntax), so the cron job eventually left a torrc Tor refuses to start with.
+# Note: Tor clients already avoid BadExit relays; this is belt-and-braces.
 LOG=/var/log/exit-feed-update.log
 TS="[$(date '+%Y-%m-%d %H:%M:%S')]"
-exec >> "$LOG" 2>&1
-
-echo "$TS Refreshing bad exit node list..."
+if [[ -t 1 ]]; then exec > >(tee -a "$LOG") 2>&1; else exec >> "$LOG" 2>&1; fi
+TORRC=/etc/tor/torrc
 
 pgrep -x tor > /dev/null || { echo "$TS Tor not running — skipping"; exit 1; }
 
-TORRC=/etc/tor/torrc
+JSON=$(curl -sf --socks5-hostname 127.0.0.1:9050 --max-time 60 \
+  "https://onionoo.torproject.org/details?flag=BadExit&fields=fingerprint" 2>/dev/null)
+[[ -n "$JSON" ]] || { echo "$TS Onionoo unreachable over Tor — keeping current list"; exit 1; }
 
-# Fetch via Tor — try two community-maintained sources
-NODES="$(torify curl -sf --max-time 30 \
-  "https://raw.githubusercontent.com/nusenu/nodesinfo/master/bad-relays/bad-exits.txt" \
-  2>/dev/null | grep -v "^#" | grep -v "^$" | tr '\n' ',' | sed 's/,$//')"
+FPRS=$(grep -oE '"fingerprint":"[0-9A-F]{40}"' <<< "$JSON" | grep -oE '[0-9A-F]{40}' \
+         | sort -u | sed 's/^/$/' | paste -sd, -)
+CURRENT=$(grep -m1 '^ExcludeExitNodes' "$TORRC" 2>/dev/null | cut -d' ' -f2-)
+COUNTRIES=$(grep -oE '\{[a-zA-Z]{2}\}' <<< "$CURRENT" | paste -sd, -)
+NEW=$(printf '%s,%s' "$COUNTRIES" "$FPRS" | sed 's/^,//; s/,$//')
+[[ -n "$NEW" ]] || { echo "$TS Nothing to exclude"; exit 0; }
 
-[[ -z "$NODES" ]] && \
-NODES="$(torify curl -sf --max-time 30 \
-  "https://dan.me.uk/torlist/?exit" \
-  2>/dev/null | grep -v "^#" | grep -v "^$" | head -100 | tr '\n' ',' | sed 's/,$//')"
+cp "$TORRC" "${TORRC}.exitfeed.bak"
+if grep -q '^ExcludeExitNodes' "$TORRC"; then
+  sed -i "s|^ExcludeExitNodes.*|ExcludeExitNodes ${NEW}|" "$TORRC"
+else
+  echo "ExcludeExitNodes ${NEW}" >> "$TORRC"
+fi
 
-if [[ -z "$NODES" ]]; then
-  echo "$TS Could not fetch list — network error or Tor not ready"
+# Never leave behind a torrc that Tor can't start with
+DEF=(); [[ -f /usr/share/tor/tor-service-defaults-torrc ]] && \
+  DEF=(--defaults-torrc /usr/share/tor/tor-service-defaults-torrc)
+if ! tor "${DEF[@]}" -f "$TORRC" --verify-config &>/dev/null; then
+  mv -f "${TORRC}.exitfeed.bak" "$TORRC"
+  echo "$TS New ExcludeExitNodes failed tor --verify-config — reverted"
   exit 1
 fi
+rm -f "${TORRC}.exitfeed.bak"
 
-# Update torrc
-if grep -q "^ExcludeExitNodes" "$TORRC"; then
-  sed -i "s/^ExcludeExitNodes.*/ExcludeExitNodes {$NODES}/" "$TORRC"
-else
-  echo "ExcludeExitNodes {$NODES}" >> "$TORRC"
-  grep -q "^StrictNodes" "$TORRC" || echo "StrictNodes 1" >> "$TORRC"
-fi
-
-# Reload Tor config
 systemctl reload tor 2>/dev/null || killall -HUP tor 2>/dev/null || true
-
-COUNT=$(echo "$NODES" | tr ',' '\n' | wc -l)
-echo "$TS Updated — $COUNT bad exits excluded"
+COUNT=0; [[ -n "$FPRS" ]] && COUNT=$(tr ',' '\n' <<< "$FPRS" | wc -l)
+echo "$TS Updated — ${COUNT} BadExit relays excluded (countries kept: ${COUNTRIES:-none})"
 SCRIPT
   chmod 755 "$UPDATER"
 
@@ -7566,17 +7711,17 @@ SCRIPT
 setup_v10_6_extras() {
   header "v10.6.0 — ADVANCED EXTRAS (10 MODULES)"
 
-  setup_usb_key
-  setup_secure_comms
-  setup_airgap_transfer
-  setup_printer_dots
-  setup_kloak
-  setup_tool_verify
-  setup_secure_ntp
-  setup_screen_lock
-  setup_exit_autoupdate
-  setup_usb_workflow
-  patch_main_menu_v10_6
+  _run_step setup_usb_key
+  _run_step setup_secure_comms
+  _run_step setup_airgap_transfer
+  _run_step setup_printer_dots
+  _run_step setup_kloak
+  _run_step setup_tool_verify
+  _run_step setup_secure_ntp
+  _run_step setup_screen_lock
+  _run_step setup_exit_autoupdate
+  _run_step setup_usb_workflow
+  _run_step patch_main_menu_v10_6
 
   success "v10.6 extras installed"
   info    "Run v10-6-status to verify all commands"
@@ -7587,7 +7732,7 @@ setup_v10_6_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: ADVANCED DEFENSE
+#  SPECTER v10.11.1 — MODULE: ADVANCED DEFENSE
 #  1.  Honeypot / MITM Detection     6.  Browser Jail (Firejail)
 #  2.  Steganographic Comms          7.  OS Fingerprint Spoof
 #  3.  Counter-Recon (scan detect)   8.  Net Wipe (trace clear)
@@ -8466,17 +8611,17 @@ SCRIPT
 setup_v10_7_extras() {
   header "v10.7.0 — ADVANCED DEFENSE (10 MODULES)"
 
-  setup_honeypot_check
-  setup_steg_comms
-  setup_counter_recon
-  setup_decoy_traffic
-  setup_physical_panic
-  setup_browser_jail
-  setup_os_spoof
-  setup_net_wipe
-  setup_tripwire
-  setup_voice_comms
-  patch_main_menu_v10_7
+  _run_step setup_honeypot_check
+  _run_step setup_steg_comms
+  _run_step setup_counter_recon
+  _run_step setup_decoy_traffic
+  _run_step setup_physical_panic
+  _run_step setup_browser_jail
+  _run_step setup_os_spoof
+  _run_step setup_net_wipe
+  _run_step setup_tripwire
+  _run_step setup_voice_comms
+  _run_step patch_main_menu_v10_7
 
   success "v10.7 defense modules installed"
   info    "Run v10-7-status to verify all commands"
@@ -8487,7 +8632,7 @@ setup_v10_7_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: MAXIMUM HARDENING
+#  SPECTER v10.11.1 — MODULE: MAXIMUM HARDENING
 #  Everything software can do against government-level surveillance
 #
 #  1.  Stream Isolation       — per-destination Tor circuits
@@ -8516,7 +8661,7 @@ setup_stream_isolation() {
   local TORRC="/etc/tor/torrc"
 
   # Backup original torrc
-  [[ ! -f "${TORRC}.pre-isolation" ]] && cp "$TORRC" "${TORRC}.pre-isolation"
+  [[ -f "${TORRC}.pre-isolation" ]] || cp "$TORRC" "${TORRC}.pre-isolation" 2>/dev/null || true
 
   # Remove any existing SocksPort lines we'd conflict with
   sed -i '/^SocksPort/d' "$TORRC"
@@ -8554,19 +8699,20 @@ LearnCircuitBuildTimeout 1
 MaxCircuitDirtiness 300
 NewCircuitPeriod 15
 
-# Circuit isolation for hidden services
-HSLayer2Nodes 6
-HSLayer3Nodes 11
+# (HSLayer2Nodes/HSLayer3Nodes take relay *lists*, not counts — "6" and "11"
+#  pinned onion-service circuits to relays nicknamed 6/11. Use vanguards-install.)
 TORRC_EOF
 
   # Reload Tor
   systemctl reload tor 2>/dev/null || killall -HUP tor 2>/dev/null || true
 
   # Update proxychains to use isolated port 9250
-  if [[ -f /etc/proxychains.conf ]]; then
-    sed -i 's/socks5.*127.0.0.1.*9050/socks5 127.0.0.1 9250/' /etc/proxychains.conf
-    sed -i 's/socks4.*127.0.0.1.*9050/socks5 127.0.0.1 9250/' /etc/proxychains.conf
-  fi
+  # (setup_proxychains writes proxychains4.conf on Debian — update both names)
+  local PC
+  for PC in /etc/proxychains4.conf /etc/proxychains.conf; do
+    [[ -f "$PC" ]] || continue
+    sed -i 's/^socks[45][[:space:]]\+127\.0\.0\.1[[:space:]]\+9050/socks5 127.0.0.1 9250/' "$PC"
+  done
 
   # circuit-status command
   cat > /usr/local/bin/circuit-status << 'SCRIPT'
@@ -8580,11 +8726,12 @@ echo -e "    9250  — Tool SOCKS     (maximum isolation)"
 echo -e "    9040  — TransProxy     (IsolateClientAddr)"
 echo -e "    5353  — DNS            (IsolateDestAddr)"
 echo ""
-# Count active circuits via control port
-CIRCUITS=$(echo -e 'AUTHENTICATE ""\r\nGETINFO circuit-status\r\nQUIT\r\n' | \
-  nc 127.0.0.1 9051 2>/dev/null | grep -c "^250-circuit-status" || echo "N/A")
-echo -e "  Active circuits : ${G}$(echo -e 'AUTHENTICATE ""\r\nGETINFO circuit-status\r\nQUIT\r\n' | \
-  nc 127.0.0.1 9051 2>/dev/null | grep -c "BUILT" 2>/dev/null || echo "check tor")${RESET}"
+# Count built circuits via the control port (cookie auth)
+if CIRCS=$(specter-torctl GETINFO circuit-status 2>/dev/null); then
+  echo -e "  Active circuits : ${G}$(grep -c ' BUILT ' <<< "$CIRCS")${RESET}"
+else
+  echo -e "  Active circuits : check tor (ControlPort unreachable — run as root)"
+fi
 SCRIPT
   chmod 755 /usr/local/bin/circuit-status
 
@@ -9259,7 +9406,7 @@ setup_crypto_log() {
 
   # Generate session HMAC key
   if [[ ! -f "$AUDIT_KEY" ]]; then
-    dd if=/dev/urandom bs=32 count=1 2>/dev/null | xxd -p -c 64 > "$AUDIT_KEY"
+    head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > "$AUDIT_KEY"
     chmod 600 "$AUDIT_KEY"
   fi
 
@@ -9443,7 +9590,7 @@ TORRC=/etc/tor/torrc
 echo -e "${BOLD}${CYAN}  BRIDGE / OBFUSCATION SELECTOR${RESET}\n"
 echo "  1) obfs4     — scrambles Tor traffic (best general choice)"
 echo "  2) Snowflake — uses CDN (works where Tor is blocked)"
-echo "  3) meek-azure — tunnels through Azure CDN (most censorship-resistant)"
+echo "  3) meek-azure — RETIRED (Azure shut meek.azureedge.net down)"
 echo "  4) Direct Tor — no bridge (fastest, less stealthy)"
 echo ""
 read -rp "  Choose [1-4]: " CHOICE
@@ -9459,33 +9606,30 @@ case "$CHOICE" in
 UseBridges 1
 ClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy
 Bridge obfs4 85.31.186.98:443 011F2599C0E9B27EE74B353155E244813763C3E5 cert=ayq0XzCwhpdysn5o0EyDUbmSOx3X/oTEbzDMvczHOdBJKlvIdHHLJGkZARtT4dcBFArPg iat-mode=0
-Bridge obfs4 38.229.33.83:80 0BAD3E5C1F0E4B8CCF680C6EB1E4DE8F3957A6D3 cert=GkJRhkPAEaLwbOqMNSVObSCEKbPT3kFR2NhMnRwbGRLcOOXDnuKJfp0A0j0b3MTfMBk6 iat-mode=0
 TORRC_EOF
+    # (a second built-in line had a fingerprint that doesn't belong to that bridge)
+    # Public built-in bridges get blocked — private ones from bridges.torproject.org are better
+    echo -e "  ${CYAN}[*]${RESET} Paste extra obfs4 lines from bridges.torproject.org (blank line = done):"
+    while IFS= read -rp "    bridge> " L && [[ -n "$L" ]]; do
+      echo "Bridge ${L#Bridge }" >> "$TORRC"
+    done
     echo -e "  ${GREEN}[+]${RESET} obfs4 bridges configured"
     ;;
   2) # Snowflake
-    if command -v snowflake-client > /dev/null 2>&1; then
-      cat >> "$TORRC" << 'TORRC_EOF'
-UseBridges 1
-ClientTransportPlugin snowflake exec /usr/bin/snowflake-client -url https://snowflake-broker.torproject.net/ -front cdn.sstatic.net -ice stun:stun.l.google.com:19302,stun:stun.antisip.com:3478 -max 3
-Bridge snowflake 192.0.2.3:1
-TORRC_EOF
-    else
-      cat >> "$TORRC" << 'TORRC_EOF'
-UseBridges 1
-ClientTransportPlugin snowflake exec /usr/lib/tor/snowflake-client
-Bridge snowflake 192.0.2.3:1
-TORRC_EOF
-    fi
+    # Tor Browser defaults — the old cdn.sstatic.net domain front is dead and the
+    # Bridge line lacked the fingerprint. Params now ride on the Bridge line.
+    SF_BIN=$(command -v snowflake-client || echo /usr/lib/tor/snowflake-client)
+    {
+      echo "UseBridges 1"
+      echo "ClientTransportPlugin snowflake exec ${SF_BIN}"
+      echo "Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.antisip.com:3478,stun:stun.epygi.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.mixvoip.com:3478,stun:stun.nextcloud.com:3478 utls-imitate=hellorandomizedalpn"
+    } >> "$TORRC"
     echo -e "  ${GREEN}[+]${RESET} Snowflake bridge configured (uses CDN — hard to block)"
     ;;
-  3) # meek-azure
-    cat >> "$TORRC" << 'TORRC_EOF'
-UseBridges 1
-ClientTransportPlugin meek_lite exec /usr/bin/obfs4proxy
-Bridge meek_lite 192.0.2.18:80 url=https://meek.azureedge.net/ front=ajax.aspnetcdn.com
-TORRC_EOF
-    echo -e "  ${GREEN}[+]${RESET} meek-azure configured (tunnels through Microsoft Azure)"
+  3) # meek-azure — retired upstream
+    echo -e "  ${YELLOW}[!]${RESET} meek-azure no longer exists (meek.azureedge.net was shut down)."
+    echo -e "      Snowflake (option 2) fills the same domain-fronting role."
+    echo -e "  ${CYAN}[*]${RESET} Leaving Tor on a direct connection."
     ;;
   4) # Direct
     echo -e "  ${GREEN}[+]${RESET} Direct Tor (no bridges)"
@@ -9595,17 +9739,17 @@ SCRIPT
 setup_v10_8_extras() {
   header "v10.8.0 — MAXIMUM HARDENING (GOV-LEVEL DEFENSE)"
 
-  setup_stream_isolation
-  setup_torbrowser_secure
-  setup_traffic_padding
-  setup_kernel_lockdown
-  setup_supply_chain
-  setup_opsec_enforcer
-  setup_entropy_boost
-  setup_crypto_log
-  setup_rf_detection
-  setup_advanced_multihop
-  patch_main_menu_v10_8
+  _run_step setup_stream_isolation
+  _run_step setup_torbrowser_secure
+  _run_step setup_traffic_padding
+  _run_step setup_kernel_lockdown
+  _run_step setup_supply_chain
+  _run_step setup_opsec_enforcer
+  _run_step setup_entropy_boost
+  _run_step setup_crypto_log
+  _run_step setup_rf_detection
+  _run_step setup_advanced_multihop
+  _run_step patch_main_menu_v10_8
 
   # Auto-start enforcer and traffic padding
   opsec-enforce start 2>/dev/null || true
@@ -9620,7 +9764,7 @@ setup_v10_8_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: ZERO TRACE PROTOCOL
+#  SPECTER v10.11.1 — MODULE: ZERO TRACE PROTOCOL
 #  Maximum detection resistance — software ceiling
 #
 #  1.  Vanguards          — guard rotation defense (Tor HS deanon)
@@ -10398,17 +10542,17 @@ SCRIPT
 setup_v10_9_extras() {
   header "v10.9.0 — ZERO TRACE PROTOCOL"
 
-  setup_vanguards
-  setup_transport_rotation
-  setup_netns_isolation
-  setup_compartments
-  setup_warrant_canary
-  setup_secureboot
-  setup_mem_forensics_defense
-  setup_noise_upgrade
-  setup_tscm_full
-  setup_guardian_mode
-  patch_main_menu_v10_9
+  _run_step setup_vanguards
+  _run_step setup_transport_rotation
+  _run_step setup_netns_isolation
+  _run_step setup_compartments
+  _run_step setup_warrant_canary
+  _run_step setup_secureboot
+  _run_step setup_mem_forensics_defense
+  _run_step setup_noise_upgrade
+  _run_step setup_tscm_full
+  _run_step setup_guardian_mode
+  _run_step patch_main_menu_v10_9
 
   noise-upgrade start    2>/dev/null || true
   transport-rotate start 2>/dev/null || true
@@ -10424,7 +10568,7 @@ setup_v10_9_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: ABSOLUTE ZERO
+#  SPECTER v10.11.1 — MODULE: ABSOLUTE ZERO
 #  Closest software can get to physical-layer security
 #
 #  1.  build-specter-usb — Bootable amnesic USB (Debian Live + SPECTER)
@@ -10574,7 +10718,7 @@ Description=MAC Address Randomization
 Before=network.target
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'for i in $(ls /sys/class/net|grep -v lo); do ip link set $i down; macchanger -r $i; ip link set $i up; done'
+ExecStart=/bin/bash -c 'for d in /sys/class/net/*; do [ -e "$$d/device" ] || continue; i=$${d##*/}; ip link set $$i down; macchanger -r $$i; ip link set $$i up; done'
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
@@ -10748,36 +10892,68 @@ setup_dualhop() {
 
   _v10_pkg i2p i2prouter
 
+  # Design note: the old config chained App → I2P(4444) → Tor(127.0.0.1:9050).
+  # That can never connect — the I2P outproxy would have to reach *your*
+  # loopback — and 4444 is I2P's HTTP proxy, not SOCKS. dualhop now runs both
+  # networks side by side and routes per destination: *.i2p → I2P, else → Tor.
   cat > /usr/local/bin/dualhop-start << 'SCRIPT'
 #!/bin/bash
 G='\033[0;32m'; R='\033[0;31m'; C='\033[0;36m'; Y='\033[1;33m'; B='\033[1m'; RESET='\033[0m'
-echo -e "${B}DUALHOP — I2P + TOR DUAL ROUTING${RESET}\n"
+echo -e "${B}DUALHOP — TOR (clearnet) + I2P (.i2p)${RESET}\n"
 systemctl is-active tor &>/dev/null || systemctl start tor
 echo -e "  ${G}[✓]${RESET} Tor: running"
 command -v i2prouter &>/dev/null || apt-get install -y -q i2p 2>/dev/null || {
   echo -e "  ${R}[!] Cannot install I2P — install manually: https://geti2p.net${RESET}"; exit 1; }
-i2prouter start 2>/dev/null &; sleep 5
+systemctl start i2p &>/dev/null || { i2prouter start &>/dev/null & }
+sleep 5
 echo -e "  ${G}[✓]${RESET} I2P: starting (allow 2-5 min to build tunnels)"
-cat > /etc/proxychains-dualhop.conf << 'PC'
+
+# The kill switch only lets the Tor user out — I2P's router needs its own exit
+if iptables -S OUTPUT 2>/dev/null | grep -q -- '-P OUTPUT DROP'; then
+  for U in i2psvc i2p; do
+    id -u "$U" &>/dev/null || continue
+    iptables -C OUTPUT -m owner --uid-owner "$U" -j ACCEPT &>/dev/null \
+      || iptables -I OUTPUT 1 -m owner --uid-owner "$U" -j ACCEPT
+    echo -e "  ${G}[✓]${RESET} Kill switch: I2P router (user $U) allowed out"
+    break
+  done
+fi
+
+cat > /etc/proxychains-dualhop-tor.conf << 'PC'
 strict_chain
 proxy_dns
 remote_dns_subnet 224
 tcp_read_time_out 15000
 tcp_connect_time_out 8000
 [ProxyList]
-socks5 127.0.0.1 4444
 socks5 127.0.0.1 9050
 PC
-echo -e "  ${G}[✓]${RESET} Chain: App → I2P(4444) → Tor(9050) → Internet"
-echo -e "  ${C}Use: dualhop-exec <command>${RESET}"
+cat > /etc/proxychains-dualhop-i2p.conf << 'PC'
+strict_chain
+proxy_dns
+remote_dns_subnet 224
+tcp_read_time_out 30000
+tcp_connect_time_out 15000
+[ProxyList]
+http 127.0.0.1 4444
+PC
+rm -f /etc/proxychains-dualhop.conf   # old, non-working chain
+echo -e "  ${G}[✓]${RESET} Routing: *.i2p → I2P (4444) · everything else → Tor (9050)"
+echo -e "  ${C}Use: dualhop-exec <command>${RESET}   (e.g. dualhop-exec curl http://i2p-projekt.i2p/)"
 echo -e "  ${Y}I2P needs 2-5 min to build tunnels. Run dualhop-status to check.${RESET}"
 SCRIPT
   chmod 755 /usr/local/bin/dualhop-start
 
   cat > /usr/local/bin/dualhop-exec << 'SCRIPT'
 #!/bin/bash
-[[ -f /etc/proxychains-dualhop.conf ]] || { echo "Run: dualhop-start"; exit 1; }
-proxychains4 -f /etc/proxychains-dualhop.conf -q "$@"
+# Route through I2P when any argument targets a .i2p host, otherwise through Tor
+[[ $# -gt 0 ]] || { echo "Usage: dualhop-exec <command> [args...]"; exit 1; }
+CONF=/etc/proxychains-dualhop-tor.conf
+for a in "$@"; do
+  [[ "$a" =~ \.i2p(/|:|$) ]] && { CONF=/etc/proxychains-dualhop-i2p.conf; break; }
+done
+[[ -f "$CONF" ]] || { echo "Run: dualhop-start"; exit 1; }
+exec proxychains4 -f "$CONF" -q "$@"
 SCRIPT
   chmod 755 /usr/local/bin/dualhop-exec
 
@@ -10785,25 +10961,25 @@ SCRIPT
 #!/bin/bash
 G='\033[0;32m'; Y='\033[1;33m'; B='\033[1m'; RESET='\033[0m'
 echo -e "${B}DUALHOP STATUS${RESET}\n"
-TOR_IP=$(torify curl -sf --max-time 10 https://api.ipify.org 2>/dev/null)
-[[ -n "$TOR_IP" ]] && echo -e "  ${G}[✓]${RESET} Tor: $TOR_IP" || echo -e "  [✗] Tor: down"
-curl -sf --max-time 5 http://127.0.0.1:7657/summaryBar &>/dev/null && \
-  echo -e "  ${G}[✓]${RESET} I2P: router active" || echo -e "  ${Y}[!]${RESET} I2P: starting (2-5 min)"
-DUAL=$(proxychains4 -f /etc/proxychains-dualhop.conf -q curl -sf --max-time 20 https://api.ipify.org 2>/dev/null)
-[[ -n "$DUAL" ]] && echo -e "  ${G}[✓]${RESET} Dual-hop: $DUAL" || echo -e "  ${Y}[!]${RESET} Dual-hop: not ready yet"
+TOR_IP=$(curl -sf --socks5-hostname 127.0.0.1:9050 --max-time 15 https://api.ipify.org 2>/dev/null)
+[[ -n "$TOR_IP" ]] && echo -e "  ${G}[✓]${RESET} Tor (clearnet): exit $TOR_IP" || echo -e "  [✗] Tor: down"
+curl -sf --max-time 5 http://127.0.0.1:7657/ -o /dev/null && \
+  echo -e "  ${G}[✓]${RESET} I2P: router console up" || echo -e "  ${Y}[!]${RESET} I2P: router not up yet"
+curl -sf --max-time 45 -x http://127.0.0.1:4444 -o /dev/null http://i2p-projekt.i2p/ && \
+  echo -e "  ${G}[✓]${RESET} I2P (.i2p): reachable" || echo -e "  ${Y}[!]${RESET} I2P (.i2p): tunnels not ready yet"
 SCRIPT
   chmod 755 /usr/local/bin/dualhop-status
 
   cat > /usr/local/bin/dualhop-stop << 'SCRIPT'
 #!/bin/bash
-i2prouter stop 2>/dev/null || true
-rm -f /etc/proxychains-dualhop.conf
+systemctl stop i2p &>/dev/null || i2prouter stop &>/dev/null || true
+rm -f /etc/proxychains-dualhop.conf /etc/proxychains-dualhop-tor.conf /etc/proxychains-dualhop-i2p.conf
 echo "Dual-hop stopped"
 SCRIPT
   chmod 755 /usr/local/bin/dualhop-stop
 
-  ok "dualhop-start      — I2P + Tor dual routing"
-  ok "dualhop-exec <cmd> — run command via I2P + Tor"
+  ok "dualhop-start      — Tor (clearnet) + I2P (.i2p) side by side"
+  ok "dualhop-exec <cmd> — routes .i2p via I2P, everything else via Tor"
   ok "dualhop-status     — check both networks"
   ok "dualhop-stop       — stop dual-hop"
 }
@@ -11046,13 +11222,13 @@ SCRIPT
 setup_v10_10_extras() {
   header "v10.10.0 — ABSOLUTE ZERO"
 
-  setup_usb_builder
-  setup_postquantum
-  setup_dualhop
-  setup_tpm
-  setup_yubikey
-  setup_hardware_checklist
-  patch_main_menu_v10_10
+  _run_step setup_usb_builder
+  _run_step setup_postquantum
+  _run_step setup_dualhop
+  _run_step setup_tpm
+  _run_step setup_yubikey
+  _run_step setup_hardware_checklist
+  _run_step patch_main_menu_v10_10
 
   success "v10.10 Absolute Zero installed"
   info    "Run v10-10-status to verify all systems"
@@ -11066,7 +11242,7 @@ setup_v10_10_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: IRON SHIELD
+#  SPECTER v10.11.1 — MODULE: IRON SHIELD
 #  Active defense layer — hardened against state-level hackers
 #
 #  1.  fortress-mode    — Whitelist-only firewall (zero inbound)
@@ -11151,9 +11327,20 @@ case "${1:-activate}" in
     iptables -A OUTPUT -d 127.0.0.1 -p udp --dport 53 -j ACCEPT
     iptables -A OUTPUT -d 127.0.0.1 -p tcp --dport 53 -j ACCEPT
 
+    # ── DHCP renewals (else the lease expires and the link drops) ─
+    iptables -A OUTPUT -p udp --sport 68 --dport 67 -j ACCEPT
+    iptables -A INPUT  -p udp --sport 67 --dport 68 -j ACCEPT
+
     # ── Redirect all TCP outbound → Tor TransPort ────────────
-    iptables -t nat -A OUTPUT ! -d 127.0.0.0/8 -p tcp -j REDIRECT --to-port 9040
+    # Tor's own relay connections must be excluded: redirecting them into its
+    # own TransPort looped Tor back on itself and killed all connectivity.
     iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-port 5353
+    if [[ -n "$TOR_UID" ]]; then
+      iptables -t nat -A OUTPUT ! -d 127.0.0.0/8 -p tcp \
+        -m owner ! --uid-owner "$TOR_UID" -j REDIRECT --to-port 9040
+    else
+      echo -e "  ${RED}[!]${RESET} Tor user not found — transparent proxy NOT enabled"
+    fi
 
     # ── Log and DROP all other attempts ──────────────────────
     iptables -A INPUT  -j LOG --log-prefix "[FORTRESS-DROP] " --log-level 4
@@ -11178,6 +11365,10 @@ case "${1:-activate}" in
     ip6tables -F; ip6tables -X
     iptables -P INPUT ACCEPT; iptables -P OUTPUT ACCEPT; iptables -P FORWARD ACCEPT
     ip6tables -P INPUT ACCEPT; ip6tables -P OUTPUT ACCEPT
+    # activate persisted the rules — persist the open state too, or fortress
+    # silently comes back on the next boot
+    iptables-save > /etc/iptables/rules.v4  2>/dev/null || true
+    ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
     echo -e "${YELLOW}[!] Fortress-mode deactivated — firewall open${RESET}"
     ;;
 
@@ -11376,7 +11567,10 @@ _ad_block_ip() {
   local IP="$1" REASON="$2"
   [[ -z "$IP" ]] && return
   # Only block actual routable IPs
-  [[ "$IP" =~ ^(127\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] && return
+  [[ "$IP" =~ ^(0\.|127\.|10\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]] && return
+  # Never block a peer we hold an established connection with — a late packet
+  # from our own Tor guard logged as FORTRESS-DROP would otherwise cut Tor off
+  ss -tn state established dst "$IP" 2>/dev/null | tail -n +2 | grep -q . && return
   if ! iptables -C INPUT -s "$IP" -j DROP &>/dev/null; then
     iptables -I INPUT -s "$IP" -j DROP
     echo "$IP" >> "$BLOCKED_LIST"
@@ -11386,8 +11580,8 @@ _ad_block_ip() {
     echo -e "  ${CYAN}Reason :${RESET} $REASON"
     echo -e "  ${CYAN}Time   :${RESET} $TS"
     # Rotate Tor circuit on attack detection
-    if command -v tor-ctrl &>/dev/null || [[ -S /var/run/tor/control ]]; then
-      echo -e '{"method":"SIGNAL","params":["NEWNYM"]}' | nc -q1 127.0.0.1 9051 &>/dev/null || true
+    # (was a JSON blob — Tor's control protocol is line-based text)
+    if specter-torctl SIGNAL NEWNYM &>/dev/null; then
       echo -e "  ${GREEN}[✓]${RESET} Tor circuit rotated"
     fi
     # Wall alert
@@ -12356,19 +12550,19 @@ SCRIPT
 # ================================================================
 
 setup_v10_11_extras() {
-  header "v10.11.0 — IRON SHIELD"
+  header "v10.11.1 — IRON SHIELD"
 
-  setup_fortress_mode
-  setup_ssh_lockdown
-  setup_auto_defend
-  setup_exfil_detect
-  setup_port_knock
-  setup_canary_deploy
-  setup_ioc_scan
-  setup_proc_harden
-  setup_sysctl_max
-  setup_log_fortify
-  patch_main_menu_v10_11
+  _run_step setup_fortress_mode
+  _run_step setup_ssh_lockdown
+  _run_step setup_auto_defend
+  _run_step setup_exfil_detect
+  _run_step setup_port_knock
+  _run_step setup_canary_deploy
+  _run_step setup_ioc_scan
+  _run_step setup_proc_harden
+  _run_step setup_sysctl_max
+  _run_step setup_log_fortify
+  _run_step patch_main_menu_v10_11
 
   success "v10.11 Iron Shield installed"
   info    "Run v10-11-status to verify all systems"
@@ -12384,7 +12578,7 @@ setup_v10_11_extras() {
 # ════════════════════════════════════════════════════════════════
 
 # ================================================================
-#  SPECTER v10.11.0 — MODULE: MENUS & ENTRYPOINT
+#  SPECTER v10.11.1 — MODULE: MENUS & ENTRYPOINT
 #  Setup wizard · Full/Quick/Stealth setup · Main menu
 #  Tools menu · Crypto menu · Docs menu · Sources menu
 #  Emergency menu · Monitor menu · CLI flags
@@ -12394,142 +12588,170 @@ setup_v10_11_extras() {
 #  SETUP MODES
 # ================================================================
 
+# Run one setup step without letting a single failure abort the whole install.
+# Bash suspends set -e inside a `cmd || …` context, so each step is best-effort;
+# failures are collected and summarised at the end instead of dying mid-way
+# with half the system configured.
+SETUP_FAILED=()
+_run_step() {
+  local rc=0
+  "$@" || rc=$?
+  if (( rc != 0 )); then
+    SETUP_FAILED+=("$1 (exit $rc)")
+    warn "Step '$1' failed (exit $rc) — continuing"
+  fi
+  return 0
+}
+
+_report_failures() {
+  echo ""
+  if (( ${#SETUP_FAILED[@]} == 0 )); then
+    ok "All setup steps completed without errors"
+  else
+    warn "${#SETUP_FAILED[@]} step(s) reported errors — setup continued past them:"
+    local f
+    for f in "${SETUP_FAILED[@]}"; do echo -e "    ${YELLOW}•${RESET} $f"; done
+    echo -e "    Session log: ${LOGFILE}"
+  fi
+  echo ""
+}
+
 full_setup() {
-  header "FULL SETUP v10.11.0 — IRON SHIELD"
+  header "FULL SETUP v10.11.1 — IRON SHIELD"
   timeline "Full setup started"
 
   preflight_checks
-  install_dependencies
+  _run_step install_dependencies
 
   # ── LAYER: System Hardening ───────────────────────────────
   header "PHASE 1/15 — SYSTEM HARDENING"
-  setup_ramdisk
-  secure_swap
-  randomize_hostname
-  randomize_mac
-  scrub_hardware_ids
-  disable_camera_mic
-  setup_usbguard
-  harden_timezone
-  kernel_hardening
-  harden_system
-  anti_forensics
-  sanitize_environment
-  setup_anti_coldboot
-  setup_boot_integrity
-  mitigate_covert_channels
+  _run_step setup_ramdisk
+  _run_step secure_swap
+  _run_step randomize_hostname
+  _run_step randomize_mac
+  _run_step scrub_hardware_ids
+  _run_step disable_camera_mic
+  _run_step setup_usbguard
+  _run_step harden_timezone
+  _run_step kernel_hardening
+  _run_step harden_system
+  _run_step anti_forensics
+  _run_step sanitize_environment
+  _run_step setup_anti_coldboot
+  _run_step setup_boot_integrity
+  _run_step mitigate_covert_channels
 
   # ── LAYER: Network ────────────────────────────────────────
   header "PHASE 2/15 — NETWORK"
-  prevent_dns_leak
-  setup_dnscrypt
-  setup_tor
-  check_guard_reputation
-  setup_killswitch
-  setup_firewall
-  setup_wireguard
-  setup_multihop
-  setup_i2p
-  setup_proxychains
-  setup_traffic_shaping
-  verify_tor
+  _run_step prevent_dns_leak
+  _run_step setup_dnscrypt
+  _run_step setup_tor
+  _run_step check_guard_reputation
+  _run_step setup_killswitch
+  _run_step setup_firewall
+  _run_step setup_wireguard
+  _run_step setup_multihop
+  _run_step setup_i2p
+  _run_step setup_proxychains
+  _run_step setup_traffic_shaping
+  _run_step verify_tor
 
   # ── LAYER: Anonymity ──────────────────────────────────────
   header "PHASE 3/15 — ANONYMITY"
-  setup_identity_manager
-  setup_pgp_identity
-  setup_contact_book
-  setup_canary_system
-  setup_browser_hardening
-  setup_onionshare
-  setup_hidden_service
-  setup_noise_generator
-  setup_circuit_rotation
-  setup_secure_clipboard
-  setup_autonuke_timer
-  setup_totp
+  _run_step setup_identity_manager
+  _run_step setup_pgp_identity
+  _run_step setup_contact_book
+  _run_step setup_canary_system
+  _run_step setup_browser_hardening
+  _run_step setup_onionshare
+  _run_step setup_hidden_service
+  _run_step setup_noise_generator
+  _run_step setup_circuit_rotation
+  _run_step setup_secure_clipboard
+  _run_step setup_autonuke_timer
+  _run_step setup_totp
 
   # ── LAYER: Cryptography ───────────────────────────────────
   header "PHASE 4/15 — CRYPTOGRAPHY"
-  setup_age_encryption
-  setup_veracrypt
-  setup_luks_vault
-  setup_password_manager
-  setup_secure_delete
-  setup_key_ceremony
-  setup_secure_notes
+  _run_step setup_age_encryption
+  _run_step setup_veracrypt
+  _run_step setup_luks_vault
+  _run_step setup_password_manager
+  _run_step setup_secure_delete
+  _run_step setup_key_ceremony
+  _run_step setup_secure_notes
 
   # ── LAYER: Document Security ──────────────────────────────
   header "PHASE 5/15 — DOCUMENT SECURITY"
-  install_metadata_tools
-  setup_pdf_sanitizer
-  setup_doc_cleaner
-  setup_safe_viewer
-  setup_bulk_processor
-  setup_beacon_scanner
-  setup_file_quarantine
+  _run_step install_metadata_tools
+  _run_step setup_pdf_sanitizer
+  _run_step setup_doc_cleaner
+  _run_step setup_safe_viewer
+  _run_step setup_bulk_processor
+  _run_step setup_beacon_scanner
+  _run_step setup_file_quarantine
 
   # ── LAYER: Sources & Emergency ────────────────────────────
   header "PHASE 6/15 — SOURCES"
-  setup_securedrop
-  setup_anonymous_dropbox
-  setup_dead_drop
-  setup_source_auth
-  setup_session_journal
+  _run_step setup_securedrop
+  _run_step setup_anonymous_dropbox
+  _run_step setup_dead_drop
+  _run_step setup_source_auth
+  _run_step setup_session_journal
 
   # ── LAYER: Emergency ──────────────────────────────────────
   header "PHASE 7/15 — EMERGENCY SYSTEMS"
-  setup_panic_button
-  setup_deadmans_switch
-  setup_duress_system
-  install_quick_nuke
-  install_nuke_script
-  setup_decoy_system
+  _run_step setup_panic_button
+  _run_step setup_deadmans_switch
+  _run_step setup_duress_system
+  _run_step install_quick_nuke
+  _run_step install_nuke_script
+  _run_step setup_decoy_system
 
   # ── LAYER: Monitoring ─────────────────────────────────────
   header "PHASE 8/15 — MONITORING & TOOLS"
-  setup_leak_monitor
-  setup_lan_monitor
-  setup_anomaly_detector
-  setup_correlation_detector
-  setup_hardware_tamper
-  system_integrity_check
-  install_integrity_check
+  _run_step setup_leak_monitor
+  _run_step setup_lan_monitor
+  _run_step setup_anomaly_detector
+  _run_step setup_correlation_detector
+  _run_step setup_hardware_tamper
+  _run_step system_integrity_check
+  _run_step install_integrity_check
 
   # ── LAYER: Tools ──────────────────────────────────────────
-  setup_route_visualiser
-  setup_profile_manager
-  setup_report_generator
-  setup_risk_assessment
+  _run_step setup_route_visualiser
+  _run_step setup_profile_manager
+  _run_step setup_report_generator
+  _run_step setup_risk_assessment
 
   # ── LAYER: v10.5 Power Extras ─────────────────────────────
   header "PHASE 9/15 — v10.5 POWER EXTRAS"
-  setup_v10_5_extras
+  _run_step setup_v10_5_extras
 
   # ── LAYER: v10.6 Advanced Extras ──────────────────────────
   header "PHASE 10/15 — v10.6 USB & COMMS"
-  setup_v10_6_extras
+  _run_step setup_v10_6_extras
 
   # ── LAYER: v10.7 Defense + Animations ─────────────────────
   header "PHASE 11/15 — v10.7 ADVANCED DEFENSE"
   anim_reset_phases 16
-  setup_v10_7_extras
+  _run_step setup_v10_7_extras
 
   # ── LAYER: v10.8 Maximum Hardening ────────────────────────
   header "PHASE 12/15 — v10.8 MAXIMUM HARDENING"
-  setup_v10_8_extras
+  _run_step setup_v10_8_extras
 
   # ── LAYER: v10.9 Zero Trace Protocol ──────────────────────
   header "PHASE 13/15 — v10.9 ZERO TRACE PROTOCOL"
-  setup_v10_9_extras
+  _run_step setup_v10_9_extras
 
   # ── LAYER: v10.10 Absolute Zero ────────────────────────────
   header "PHASE 14/15 — v10.10 ABSOLUTE ZERO"
-  setup_v10_10_extras
+  _run_step setup_v10_10_extras
 
   # ── LAYER: v10.11 Iron Shield ──────────────────────────────
   header "PHASE 15/15 — v10.11 IRON SHIELD"
-  setup_v10_11_extras
+  _run_step setup_v10_11_extras
 
   # ── Start critical monitors ────────────────────────────────
   leak-monitor start    2>/dev/null || true
@@ -12542,11 +12764,14 @@ full_setup() {
   trip-wire start       2>/dev/null || true
   opsec-enforce start   2>/dev/null || true
 
+  _run_step save_config   # persist choices (e.g. EXCLUDE_14EYES) for the next run
+  _report_failures
   timeline "Full setup complete"
 
   # Final score + animated completion
   local SCORE
-  SCORE=$(calculate_opsec_score | head -1)
+  SCORE=$(calculate_opsec_score 2>/dev/null) || true
+  SCORE="${SCORE%%$'\n'*}"; SCORE="${SCORE:-0}"
   anim_setup_complete "$SCORE"
 
   echo -e "  ${CYAN}Workspace    :${RESET} /root/research  (RAM disk)"
@@ -12562,41 +12787,43 @@ full_setup() {
 }
 
 quick_setup() {
-  header "QUICK SETUP v10.11.0"
+  header "QUICK SETUP v10.11.1"
   timeline "Quick setup started"
   preflight_checks
-  setup_ramdisk
-  randomize_mac
-  harden_timezone
-  prevent_dns_leak
-  setup_tor
-  setup_killswitch
-  setup_firewall
-  verify_tor
-  setup_leak_monitor
-  install_quick_nuke
-  install_nuke_script
-  install_integrity_check
+  _run_step setup_ramdisk
+  _run_step randomize_mac
+  _run_step harden_timezone
+  _run_step prevent_dns_leak
+  _run_step setup_tor
+  _run_step setup_killswitch
+  _run_step setup_firewall
+  _run_step verify_tor
+  _run_step setup_leak_monitor
+  _run_step install_quick_nuke
+  _run_step install_nuke_script
+  _run_step install_integrity_check
   noise-generator start 2>/dev/null || true
+  _report_failures
   echo -e "\n${GREEN}[+] Quick setup complete.${RESET}"
   echo -e "${CYAN}[*] Run: show-route | dashboard | session-nuke${RESET}"
   timeline "Quick setup complete"
 }
 
 stealth_setup() {
-  header "STEALTH SETUP v10.11.0 (MINIMAL FOOTPRINT)"
+  header "STEALTH SETUP v10.11.1 (MINIMAL FOOTPRINT)"
   timeline "Stealth setup started"
   # Only essential — leaves minimal traces
   preflight_checks
-  setup_ramdisk
-  randomize_mac
-  randomize_hostname
-  prevent_dns_leak
-  kernel_hardening
-  setup_tor
-  setup_killswitch
-  verify_tor
-  install_nuke_script
+  _run_step setup_ramdisk
+  _run_step randomize_mac
+  _run_step randomize_hostname
+  _run_step prevent_dns_leak
+  _run_step kernel_hardening
+  _run_step setup_tor
+  _run_step setup_killswitch
+  _run_step verify_tor
+  _run_step install_nuke_script
+  _report_failures
   echo -e "\n${GREEN}[+] Stealth setup complete.${RESET}"
   echo -e "${CYAN}[*] Minimal install — only Tor + kill switch + MAC randomization.${RESET}"
   echo -e "${YELLOW}[!] Run session-nuke immediately when done.${RESET}"
@@ -12650,9 +12877,10 @@ run_setup_wizard() {
 #  MAIN MENU
 # ================================================================
 show_main_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear; print_banner
-    echo -e "  ${BOLD}MAIN MENU — v10.11.0 — IRON SHIELD${RESET}"
+    echo -e "  ${BOLD}MAIN MENU — v10.11.1 — IRON SHIELD${RESET}"
     echo "  ════════════════════════════════════════════════"
     echo "  ── Setup ────────────────────────────────────────"
     echo "  1)  Full setup        (all protections)"
@@ -12682,7 +12910,7 @@ show_main_menu() {
     echo "  21) Session nuke      (complete wipe)"
     echo "  0)  Exit"
     echo ""
-    read -rp "  Choice: " CH
+    read -rp "  Choice: " CH || exit 0
     case "$CH" in
       1)  full_setup;                        read -rp "  Press Enter..." _ ;;
       2)  quick_setup;                       read -rp "  Press Enter..." _ ;;
@@ -12713,6 +12941,7 @@ show_main_menu() {
 
 # ── Tools menu ───────────────────────────────────────────────────
 show_tools_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear
     echo -e "  ${BOLD}ANONYMITY & TOOLS MENU${RESET}"
@@ -12739,7 +12968,7 @@ show_tools_menu() {
     echo "  16) check-watermark <f>       — trace leaks"
     echo "  17) Back"
     echo ""
-    read -rp "  Choice: " T
+    read -rp "  Choice: " T || return 0
     case "$T" in
       1)  read -rp "  Name: " N; new-identity "$N" 2>/dev/null; read -rp "..." _ ;;
       2)  list-identities 2>/dev/null; read -rp "..." _ ;;
@@ -12765,6 +12994,7 @@ show_tools_menu() {
 
 # ── Crypto menu ──────────────────────────────────────────────────
 show_crypto_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear
     echo -e "  ${BOLD}CRYPTOGRAPHY MENU${RESET}"
@@ -12790,7 +13020,7 @@ show_crypto_menu() {
     echo "  15) secure-wipe <file>        — 7-pass shred"
     echo "  16) Back"
     echo ""
-    read -rp "  Choice: " T
+    read -rp "  Choice: " T || return 0
     case "$T" in
       1)  read -rp "  File: " F; age-encrypt "$F" 2>/dev/null; read -rp "..." _ ;;
       2)  read -rp "  File: " F; age-decrypt "$F" 2>/dev/null; read -rp "..." _ ;;
@@ -12815,6 +13045,7 @@ show_crypto_menu() {
 
 # ── Documents menu ───────────────────────────────────────────────
 show_docs_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear
     echo -e "  ${BOLD}DOCUMENT SECURITY MENU${RESET}"
@@ -12832,7 +13063,7 @@ show_docs_menu() {
     echo "  11) check-watermark <f>       — trace watermark"
     echo "  12) Back"
     echo ""
-    read -rp "  Choice: " T
+    read -rp "  Choice: " T || return 0
     case "$T" in
       1)  read -rp "  Dir: " D; stripall "$D" 2>/dev/null; read -rp "..." _ ;;
       2)  read -rp "  File: " F; sanitize-pdf "$F" 2>/dev/null; read -rp "..." _ ;;
@@ -12853,6 +13084,7 @@ show_docs_menu() {
 
 # ── Sources menu ─────────────────────────────────────────────────
 show_sources_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear
     echo -e "  ${BOLD}SOURCE PROTECTION MENU${RESET}"
@@ -12873,7 +13105,7 @@ show_sources_menu() {
     echo "  11) journal read              — view journal"
     echo "  12) Back"
     echo ""
-    read -rp "  Choice: " T
+    read -rp "  Choice: " T || return 0
     case "$T" in
       1)  sd-client 2>/dev/null; read -rp "..." _ ;;
       2)  dropbox-create 2>/dev/null; read -rp "..." _ ;;
@@ -12894,6 +13126,7 @@ show_sources_menu() {
 
 # ── Emergency menu ───────────────────────────────────────────────
 show_emergency_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear
     echo -e "  ${BOLD}${RED}EMERGENCY MENU${RESET}"
@@ -12916,7 +13149,7 @@ show_emergency_menu() {
     echo "  11) autonuke-timer stop    — stop inactivity timer"
     echo "  12) Back"
     echo ""
-    read -rp "  Choice: " T
+    read -rp "  Choice: " T || return 0
     case "$T" in
       1)  panic 2>/dev/null ;;
       2)  quick-nuke 2>/dev/null; read -rp "..." _ ;;
@@ -12937,6 +13170,7 @@ show_emergency_menu() {
 
 # ── Monitor menu ─────────────────────────────────────────────────
 show_monitor_menu() {
+  set +e   # interactive menu: one failing tool must not kill it
   while true; do
     clear
     echo -e "  ${BOLD}MONITORING MENU${RESET}"
@@ -12965,7 +13199,7 @@ show_monitor_menu() {
     echo "  18) journal read"
     echo "  19) Back"
     echo ""
-    read -rp "  Choice: " T
+    read -rp "  Choice: " T || return 0
     case "$T" in
       1)  show_dashboard ;;
       2)  show-route 2>/dev/null; read -rp "..." _ ;;
@@ -12994,6 +13228,37 @@ show_monitor_menu() {
 # ================================================================
 #  ENTRYPOINT
 # ================================================================
+_usage() {
+  cat << USAGE
+SPECTER v${VERSION} — ${CODENAME}
+
+Usage: sudo $0 [option]
+
+  Setup      --full | --quick | --stealth | --wizard | --menu (default)
+  Modules    --v10-9 | --v10-10 | --v10-11
+  Status     --score | --dashboard | --verify | --integrity | --tamper | --route
+  Defense    --guardian | --fortress | --autodefend | --ioc | --tscm | --canary
+  Emergency  --panic | --nuke | --quick-nuke | --deadman | --noise-stop
+  Hardware   --build-usb | --pq | --dualhop | --tpm | --hardware
+  Info       --checklist | --physical | --report | --risk | --help | --version
+
+  Disable animations:  ANIM_ENABLED=0 sudo $0 --full
+  Every installed command is listed in COMMANDS.md
+USAGE
+}
+
+case "${1:-}" in
+  -h|--help)    _usage; exit 0 ;;
+  -V|--version) echo "SPECTER v${VERSION} (${CODENAME})"; exit 0 ;;
+  --checklist|--physical) ;;   # read-only, fine without root
+  *)
+    # Everything else writes to /usr/local/bin, /etc or iptables — fail early
+    # instead of dying halfway through under set -e
+    [[ $EUID -eq 0 ]] || { echo "SPECTER must run as root:  sudo $0 ${1:-}" >&2; exit 1; }
+    install_torctl_helper
+    ;;
+esac
+
 print_banner
 
 case "${1:-}" in
@@ -13008,9 +13273,7 @@ case "${1:-}" in
   --quick-nuke)  /usr/local/bin/quick-nuke ;;
   --checklist)   print_opsec_checklist ;;
   --physical)    physical_opsec_checklist ;;
-  --score)       S=$(calculate_opsec_score | head -1)
-                 echo "OPSEC Score: $S/100"
-                 calculate_opsec_score | tail -n +2 ;;
+  --score)       calculate_opsec_score | tail -n +2 ;;   # was computed twice (2× 8s Tor probe)
   --integrity)   system_integrity_check; integrity-check 2>/dev/null ;;
   --tamper)      /usr/local/bin/tamper-check ;;
   --route)       /usr/local/bin/show-route ;;
@@ -13021,9 +13284,9 @@ case "${1:-}" in
   --guardian)    /usr/local/bin/guardian-mode start ;;
   --canary)      /usr/local/bin/warrant-canary ;;
   --tscm)        /usr/local/bin/tscm-full ;;
-  --v10-9)       setup_v10_9_extras ;;
-  --v10-10)      setup_v10_10_extras ;;
-  --v10-11)      setup_v10_11_extras ;;
+  --v10-9)       _run_step setup_v10_9_extras;  _report_failures ;;
+  --v10-10)      _run_step setup_v10_10_extras; _report_failures ;;
+  --v10-11)      _run_step setup_v10_11_extras; _report_failures ;;
   --fortress)    /usr/local/bin/fortress-mode activate ;;
   --autodefend)  /usr/local/bin/auto-defend start ;;
   --ioc)         /usr/local/bin/ioc-scan ;;
@@ -13033,5 +13296,5 @@ case "${1:-}" in
   --tpm)         /usr/local/bin/tpm-check ;;
   --hardware)    /usr/local/bin/hardware-checklist ;;
   --menu|"")     show_main_menu ;;
-  *)             show_main_menu ;;
+  *)             echo "Unknown option: $1" >&2; _usage >&2; exit 2 ;;
 esac

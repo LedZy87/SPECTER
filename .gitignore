@@ -1,4 +1,4 @@
-﻿v10_*.sh
+v10_*.sh
 specter_build.sh
 *.log
 *.pid

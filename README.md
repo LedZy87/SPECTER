@@ -1,6 +1,6 @@
 <div align="center">
 
-<img width="100%" src="https://capsule-render.vercel.app/api?type=waving&color=0:0d0d0d,30:1a0000,60:330000,100:ff0000&height=280&section=header&text=S%20P%20E%20C%20T%20E%20R&fontSize=100&fontColor=ff0000&animation=fadeIn&fontAlignY=45&desc=%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%20%20v10.11.0%20%E2%80%94%20IRON%20SHIELD%20%20%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88&descSize=14&descAlignY=65&descColor=cc0000&stroke=ff0000&strokeWidth=2"/>
+<img width="100%" src="https://capsule-render.vercel.app/api?type=waving&color=0:0d0d0d,30:1a0000,60:330000,100:ff0000&height=280&section=header&text=S%20P%20E%20C%20T%20E%20R&fontSize=100&fontColor=ff0000&animation=fadeIn&fontAlignY=45&desc=%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%20%20v10.11.1%20%E2%80%94%20IRON%20SHIELD%20%20%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88%E2%96%88&descSize=14&descAlignY=65&descColor=cc0000&stroke=ff0000&strokeWidth=2"/>
 
 </div>
 
@@ -10,7 +10,7 @@
 
 <br/>
 
-![Version](https://img.shields.io/badge/▓▓▓_VERSION-v10.11.0_IRON_SHIELD-ff0000?style=for-the-badge&logoColor=white)
+![Version](https://img.shields.io/badge/▓▓▓_VERSION-v10.11.1_IRON_SHIELD-ff0000?style=for-the-badge&logoColor=white)
 ![Lines](https://img.shields.io/badge/▓▓▓_CODEBASE-14%2C500%2B_LINES-cc0000?style=for-the-badge)
 ![Commands](https://img.shields.io/badge/▓▓▓_COMMANDS-160%2B-990000?style=for-the-badge)
 ![Layers](https://img.shields.io/badge/▓▓▓_LAYERS-11-660000?style=for-the-badge)
@@ -211,6 +211,50 @@ panic                  # EMERGENCY — immediate, no confirmation
 
 ---
 
+## ░▒▓█ `HARDENED — v10.11.1` █▓▒░
+
+A full audit of every layer. **100+ fixes** — no new attack surface, just everything working the way it was meant to.
+
+```
+── TOR ────────────────────────────────────────────────────────
+torrc              → invalid options removed — Tor starts clean, every time
+specter-torctl     → cookie-auth control port — circuit rotation finally real
+rotate-circuit     → SIGNAL NEWNYM done right (identity, noise, auto-defend)
+exit-feed-update   → BadExit relays via Onionoo — validated, auto-rollback
+bad-exit-block     → no more dropping random relays (or your own guard)
+guard check        → modern Tor state format + live Onionoo flags
+bridge-select      → Snowflake on CDN77 — dead fronts & meek-azure retired
+onion services     → HSLayer misconfig removed — .onion circuits restored
+14-eyes exclusion  → now opt-in — full exit pool by default, your choice saved
+
+── FIREWALL ───────────────────────────────────────────────────
+fortress-mode      → Tor no longer loops into itself — network stays up
+kill switch        → DHCP renewals allowed — no silent drop after hours
+fortress off       → persisted — no surprise lockdown after reboot
+IPv6 block         → works on kernels with IPv6 compiled out
+
+── EMERGENCY ──────────────────────────────────────────────────
+session-nuke       → restores system BEFORE wiping — no more dead DNS
+USB dead man's key → pull = nuke, guaranteed — detached from udev, fails CLOSED
+usb-key-setup      → refuses any mounted/system disk (NVMe included)
+dead man / autonuke→ input validated — a typo can't crash the switch
+
+── SYSTEM ─────────────────────────────────────────────────────
+RAM disk           → always noexec,nosuid,nodev + full layout
+MAC randomizer     → every physical NIC (wlo1 & co.) — valid unicast MACs
+mac-rotate         → keeps your live uplink connected (ROTATE_UPLINK=1 to force)
+MSR access         → userspace writes now DISABLED (was accidentally on)
+kernel hardening   → no more aborts on non-Debian kernels
+dualhop            → Tor for clearnet + I2P for .i2p — actually connects
+
+── RELIABILITY ────────────────────────────────────────────────
+--full             → every step best-effort + failure summary at the end
+menus / dashboard  → survive failing tools, no intro replay every refresh
+CLI                → --help, --version, root check, unknown flags rejected
+```
+
+---
+
 ## ░▒▓█ `IRON SHIELD — v10.11` █▓▒░
 
 The latest release adds **active defense** — SPECTER doesn't just protect, it fights back.
@@ -237,7 +281,7 @@ For those operating in the most hostile environments on earth.
 ```
 pq-keygen          → Kyber-1024 + Dilithium3 post-quantum keypair
 pq-encrypt         → quantum-resistant file encryption
-dualhop-start      → route through I2P AND Tor simultaneously
+dualhop-start      → Tor for clearnet + I2P for .i2p, side by side
 tpm-seal           → bind secrets to your exact hardware boot state
 yubikey-setup      → hardware token — no key, no access. ever.
 build-specter-usb  → bootable amnesic USB — leaves zero traces on host
@@ -250,6 +294,7 @@ build-specter-usb  → bootable amnesic USB — leaves zero traces on host
 <div align="center">
 
 ```
+v10.11.1  ████████████████████  13,300+ lines  IRON SHIELD · 100+ fixes
 v10.11.0  ████████████████████  14,500+ lines  IRON SHIELD
 v10.10.0  ██████████████████░░  13,500+ lines  ABSOLUTE ZERO
 v10.9.0   ████████████████░░░░  12,000+ lines  ZERO TRACE PROTOCOL
@@ -304,7 +349,7 @@ This tool provides no offensive capabilities. It does not bypass any specific or
 ```
 ╔══════════════════════════════════════════╗
 ║                                          ║
-║   [ SPECTER v10.11.0 — IRON SHIELD ]     ║
+║   [ SPECTER v10.11.1 — IRON SHIELD ]     ║
 ║   [ BUILT BY LEDZY                 ]     ║
 ║   [ ALL LOGS WIPED                 ]     ║
 ║   [ YOU WERE NEVER HERE            ]     ║
